@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "my_package"
+name = "_octp_pp"
 crate-type = ["cdylib"]
 
 [dependencies]

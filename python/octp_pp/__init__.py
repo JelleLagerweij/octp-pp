@@ -1,0 +1,912 @@
+"""octp_pp — OCTP LAMMPS post-processing with a Rust core and Plotly visualisation."""
+
+from __future__ import annotations
+
+from typing import Union
+
+import numpy as np
+import pandas as pd
+import scipy.constants as co
+import scipy.integrate as inter
+import uncertainties as unc
+from plotly.subplots import make_subplots
+import plotly.graph_objects as go
+
+from . import _octp_pp as _core
+
+# ─── colour helpers (matches matplotlib tab10) ───────────────────────────────
+
+_TAB10 = [
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
+    "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+]
+
+
+def _color(i: int) -> str:
+    return _TAB10[i % len(_TAB10)]
+
+
+# ─── main class ──────────────────────────────────────────────────────────────
+
+class PP_OCTP:
+    """Post-process OCTP output files and average over multiple parallel runs.
+
+    Parameters
+    ----------
+    folder:
+        Root directory that contains the per-run sub-folders.
+    f_runs:
+        List of sub-folder names, e.g. ``['run_1', 'run_2', …]``.
+    groups:
+        OCTP group names in any order, e.g. ``['wat', 'Na', 'OH', 'SCN']``.
+    dt:
+        Timestep (fs).  Converts LAMMPS step numbers to physical time.
+    plotting:
+        When ``True`` every method that supports it will create and display
+        an interactive Plotly figure.
+    """
+
+    def __init__(
+        self,
+        folder: str,
+        f_runs: list[str],
+        groups: list[str],
+        dt: float = 1.0,
+        plotting: bool = False,
+    ) -> None:
+        self.f_folder = folder
+        self.f_runs = list(f_runs)
+        self.f_file = [f"{folder}/{run}" for run in self.f_runs]
+
+        self.filenames()
+        self.changefit()
+        self.groups = list(groups)
+        self.plotting = plotting
+        self.dt = dt
+
+        self.results = pd.DataFrame()
+        self.results["Legend"] = ["Mean", "std", "# success"]
+
+        self.mandatory_ran = False
+
+        # Plotly figures stored by name so the caller can access them later.
+        self.figures: dict[str, go.Figure] = {}
+
+    # ── configuration ────────────────────────────────────────────────────────
+
+    def filenames(
+        self,
+        volume: Union[str, bool] = False,
+        density: Union[str, bool] = False,
+        thermo_prop: Union[str, bool] = False,
+        Diff_self: Union[str, bool] = False,
+        Diff_Onsag: Union[str, bool] = False,
+        viscosity: Union[str, bool] = False,
+        T_conduc: Union[str, bool] = False,
+        rdf: Union[str, bool] = False,
+        bond_angle: Union[str, bool] = False,
+        log: Union[str, bool] = False,
+    ) -> None:
+        """Set (or reset to default) the output-file names used by each method."""
+        self.f_V = "/volume.dat"
+        self.f_density = "/density.dat"
+        self.f_thermo_prop = "/nvt_prod.dat"
+        self.f_Ds = "/selfdiffusivity.dat"
+        self.f_DO = "/onsagercoefficient.dat"
+        self.f_visc = "/viscosity.dat"
+        self.f_conT = "/thermconductivity.dat"
+        self.f_rdf = "/rdf.dat"
+        self.f_bond_angle = "/bond_angle.dat"
+        self.f_log = "/log.lammps"
+
+        if volume:
+            self.f_V = "/" + volume
+        if density:
+            self.f_density = "/" + density
+        if thermo_prop:
+            self.f_thermo_prop = "/" + thermo_prop
+        if Diff_self:
+            self.f_Ds = "/" + Diff_self
+        if Diff_Onsag:
+            self.f_DO = "/" + Diff_Onsag
+        if viscosity:
+            self.f_visc = "/" + viscosity
+        if T_conduc:
+            self.f_conT = "/" + T_conduc
+        if rdf:
+            self.f_rdf = "/" + rdf
+        if log:
+            self.f_log = "/" + log
+        if bond_angle:
+            self.f_bond_angle = "/" + bond_angle
+
+    def changefit(
+        self,
+        margin: float = 0.1,
+        Minc: int = 15,
+        Mmax: int = 40,
+        er_max: float = 0.05,
+    ) -> None:
+        """Adjust fitting parameters used by :meth:`diff_calculator`."""
+        self.margin = margin
+        self.Minc = Minc
+        self.Mmax = Mmax
+        self.er_max = er_max
+
+    # ── internal figure helpers ───────────────────────────────────────────────
+
+    def _get_fig(self, name: str) -> go.Figure:
+        if name not in self.figures:
+            self.figures[name] = go.Figure()
+        return self.figures[name]
+
+    def _show(self, name: str) -> None:
+        if name in self.figures:
+            self.figures[name].show()
+
+    # ── pre-flight check ──────────────────────────────────────────────────────
+
+    def check_succesfull(self, T_min: float) -> None:
+        """Drop runs whose production phase is shorter than *T_min* ns."""
+        good = []
+        for i, run in enumerate(self.f_runs):
+            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            t = np.array(data["TimeStep"]) * self.dt
+            if t[-1] > T_min * 1e6:
+                good.append(run)
+        print(len(good), "statistically successful runs for", self.f_folder)
+        self.f_runs = good
+        self.f_file = [f"{self.f_folder}/{run}" for run in self.f_runs]
+
+    # ── mandatory properties ──────────────────────────────────────────────────
+
+    def mandatory_properties(self) -> None:
+        """Compute volume, box size, temperature, and particle counts.
+
+        This is called automatically by every optional method if it has not
+        yet been run.
+        """
+        # Volume and box size
+        V = np.array([
+            _core.parse_volume_density(self.f_file[i] + self.f_V) * 1e-30
+            for i in range(len(self.f_file))
+        ])
+        L = V ** (1 / 3)
+        self.V = V
+        self.L = L
+        self.results["Volume/[m^3]"] = self.repacking_results(V)
+        self.results["Box size/[m]"] = self.repacking_results(L)
+
+        # Temperature
+        T = np.zeros(len(self.f_file))
+        for i in range(len(self.f_file)):
+            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            T_i = np.array(data["c_T"])
+            T[i] = float(np.mean(T_i))
+
+            if self.plotting:
+                t = np.array(data["TimeStep"]) * self.dt
+                fig = self._get_fig("temperature")
+                fig.add_trace(go.Scatter(
+                    x=t, y=T_i,
+                    name=self.f_runs[i],
+                    line=dict(color=_color(i)),
+                ))
+
+        if self.plotting:
+            fig = self._get_fig("temperature")
+            fig.update_layout(
+                title="temperature",
+                xaxis_title="time (fs)",
+                yaxis_title="temperature (K)",
+            )
+            self._show("temperature")
+
+        self.T = T
+        self.results["Temperature/[K]"] = [float(np.mean(T)), float(np.std(T)), len(self.f_file)]
+
+        # Particle counts from first run's log file
+        N_per_group = np.zeros(len(self.groups))
+        for i, group in enumerate(self.groups):
+            N_per_group[i] = _core.read_group_count(self.f_file[0] + self.f_log, group)
+        self.N_per_group = N_per_group
+        self.N_tot = float(np.sum(N_per_group))
+
+        for i, group in enumerate(self.groups):
+            self.results["Number of " + group] = [N_per_group[i], 0, len(self.f_file)]
+
+        self.mandatory_ran = True
+
+    # ── convenience wrapper kept for backward compatibility ───────────────────
+
+    def read_thermoprop(self, filename: str, property: str) -> np.ndarray:
+        data = _core.parse_thermoprop(filename)
+        if property not in data:
+            raise KeyError(f"Property '{property}' not in '{filename}'")
+        return np.array(data[property])
+
+    # ── optional scalar/time-series properties ────────────────────────────────
+
+    def pressure(
+        self,
+        plotting: bool = False,
+        mov_ave: Union[bool, int] = False,
+    ) -> None:
+        """Compute average pressure (Pa) over the production run."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        p_l = []
+        for i in range(len(self.f_file)):
+            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            p_i = np.array(data["c_P"]) * co.atm
+            p_l.append(float(np.mean(p_i)))
+
+            if self.plotting or plotting:
+                t = np.array(data["TimeStep"]) * self.dt
+                p_plot = (
+                    pd.DataFrame(p_i).ewm(span=mov_ave).mean().values.flatten()
+                    if mov_ave else p_i
+                )
+                fig = self._get_fig("pressure")
+                fig.add_trace(go.Scatter(
+                    x=t, y=p_plot * 1e-5,
+                    name=f"{self.f_runs[i]}, p_ave={p_l[-1]*1e-5:.2f} bar",
+                    line=dict(color=_color(i)),
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("pressure")
+            fig.update_layout(
+                title="pressure",
+                xaxis_title="time (fs)",
+                yaxis_title="pressure (bar)",
+            )
+            self._show("pressure")
+
+        self.results["Pressure/[Pa]"] = [
+            float(np.mean(p_l)), float(np.std(p_l)), len(self.f_file)
+        ]
+
+    def tot_energy(
+        self,
+        plotting: bool = False,
+        mov_ave: Union[bool, int] = False,
+        unit_conversion: float = 4.184,
+    ) -> None:
+        """Compute average total energy (kJ)."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        fact = unit_conversion
+        E_l = []
+        for i in range(len(self.f_file)):
+            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            E_i = np.array(data["v_TotEn"])
+            E_l.append(float(np.mean(E_i)))
+
+            if self.plotting or plotting:
+                t = np.array(data["TimeStep"]) * self.dt
+                E_plot = (
+                    pd.DataFrame(E_i).ewm(span=mov_ave).mean().values.flatten() * fact
+                    if mov_ave else E_i * fact
+                )
+                fig = self._get_fig("total energy")
+                fig.add_trace(go.Scatter(
+                    x=t, y=E_plot,
+                    name=self.f_runs[i],
+                    line=dict(color=_color(i)),
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("total energy")
+            fig.update_layout(
+                title="total energy",
+                xaxis_title="time (fs)",
+                yaxis_title="total energy (kJ)",
+            )
+            self._show("total energy")
+
+        self.results["Tot Energy/[kJ]"] = [
+            float(np.mean(E_l)), float(np.std(E_l)), len(self.f_file)
+        ]
+
+    def pot_energy(
+        self,
+        plotting: bool = False,
+        mov_ave: Union[bool, int] = False,
+        unit_conversion: float = 4.184,
+    ) -> None:
+        """Compute average potential energy (kJ)."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        fact = unit_conversion
+        E_l = []
+        for i in range(len(self.f_file)):
+            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            E_i = np.array(data["v_PotEn"])
+            E_l.append(float(np.mean(E_i) * fact))
+
+            if self.plotting or plotting:
+                t = np.array(data["TimeStep"]) * self.dt
+                E_plot = (
+                    pd.DataFrame(E_i).ewm(span=mov_ave).mean().values.flatten() * fact
+                    if mov_ave else E_i * fact
+                )
+                fig = self._get_fig("potential energy")
+                fig.add_trace(go.Scatter(
+                    x=t, y=E_plot,
+                    name=self.f_runs[i],
+                    line=dict(color=_color(i)),
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("potential energy")
+            fig.update_layout(
+                title="potential energy",
+                xaxis_title="time (fs)",
+                yaxis_title="potential energy (kJ)",
+            )
+            self._show("potential energy")
+
+        self.results["Potential Energy/[kJ]"] = [
+            float(np.mean(E_l)), float(np.std(E_l)), len(self.f_file)
+        ]
+
+    def density(self) -> None:
+        """Compute average density (kg/m³) from the NPT ensemble."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        rho = [
+            _core.parse_volume_density(self.f_file[i] + self.f_density) * 1000.0
+            for i in range(len(self.f_file))
+        ]
+        self.results["Density/[kg/m^3]"] = [
+            float(np.mean(rho)), float(np.std(rho)), len(self.f_file)
+        ]
+
+    def molarity(self, group: str) -> None:
+        """Compute molarity of *group* in mol/l_solution."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        idx = self.groups.index(group)
+        N = self.N_per_group[idx]
+        M = (N / co.N_A) / (self.V * 1000.0)
+        self.results[f"Molarity {group}/[mol/l]"] = [
+            float(np.mean(M)), float(np.std(M)), len(self.f_file)
+        ]
+
+    def molality(self, group: str, group_solvent: str, u_solvent: float) -> None:
+        """Compute molality of *group* in mol/kg_solvent."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        idx = self.groups.index(group)
+        N = self.N_per_group[idx]
+        idx_s = self.groups.index(group_solvent)
+        N_solv = self.N_per_group[idx_s]
+        m = N / (N_solv * (u_solvent / 1000.0))
+        self.results[f"Molality {group}/[mol/kg]"] = [float(m), 0, len(self.f_file)]
+
+    # ── structural properties ─────────────────────────────────────────────────
+
+    def coord_number(
+        self,
+        solvent: str = "wat",
+        plotting: bool = False,
+        mov_ave: Union[bool, int] = False,
+        n_maxi: int = 3,
+    ) -> None:
+        """Compute the coordination number for each group around *solvent*."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        if solvent not in self.groups:
+            raise ValueError(f"Solvent '{solvent}' not in groups: {self.groups}")
+
+        for i, group in enumerate(self.groups):
+            fig_name = f"RDF {group}-{solvent}"
+
+            coord_pos = np.zeros(len(self.f_file))
+            coord_val = np.zeros(len(self.f_file))
+
+            if (self.plotting or plotting) and fig_name not in self.figures:
+                self.figures[fig_name] = make_subplots(
+                    specs=[[{"secondary_y": True}]]
+                )
+                self.figures[fig_name].update_layout(
+                    title=fig_name,
+                    xaxis_title="Radius (Å)",
+                )
+                self.figures[fig_name].update_yaxes(
+                    title_text="g(r)", secondary_y=False
+                )
+                self.figures[fig_name].update_yaxes(
+                    title_text="Coordination Number", secondary_y=True
+                )
+
+            for k in range(len(self.f_file)):
+                data = _core.parse_octp_file(self.f_file[k] + self.f_rdf)
+                r = np.array(data["Radius"])
+
+                key = f"rdf__{group}_{solvent}"
+                alt = f"rdf__{solvent}_{group}"
+                if key in data:
+                    gr = np.array(data[key])
+                elif alt in data:
+                    gr = np.array(data[alt])
+                else:
+                    raise KeyError(f"RDF column not found for {group}-{solvent}")
+
+                num_dens = self.N_per_group[self.groups.index(solvent)] / (self.V[k] * 1e30)
+
+                if mov_ave:
+                    gr = pd.DataFrame(gr).ewm(span=mov_ave).mean().values.flatten()
+
+                coord_run = 4.0 * np.pi * num_dens * inter.cumulative_simpson(
+                    r ** 2 * gr, x=r
+                )
+
+                r_min_search = int(np.argmin(np.abs(r - 0.8)))
+                start = _core.local_maximum_finder(gr.tolist(), r_min_search, n_maxi)
+                stop = _core.local_maximum_finder(gr.tolist(), start, n_maxi)
+
+                imin = start + int(np.argmin(gr[start:stop]))
+                coord_pos[k] = r[imin]
+                coord_val[k] = coord_run[imin]
+
+                if self.plotting or plotting:
+                    fig = self.figures[fig_name]
+                    fig.add_trace(
+                        go.Scatter(x=r, y=gr, name=self.f_runs[k],
+                                   line=dict(color=_color(k))),
+                        secondary_y=False,
+                    )
+                    fig.add_trace(
+                        go.Scatter(x=r[:-1], y=coord_run, name=self.f_runs[k],
+                                   showlegend=False, line=dict(color=_color(k))),
+                        secondary_y=True,
+                    )
+
+            pos_rep = self.repacking_results(coord_pos)
+            val_rep = self.repacking_results(coord_val)
+
+            self.results[f"Coord Number location {group}-{solvent} in m"] = [
+                pos_rep[0] * 1e-10, pos_rep[1] * 1e-10, len(self.f_file)
+            ]
+            self.results[f"Coord Number value {group}-{solvent}"] = val_rep
+
+            if self.plotting or plotting:
+                fig = self.figures[fig_name]
+                fig.add_trace(
+                    go.Scatter(
+                        x=[pos_rep[0]], y=[val_rep[0]],
+                        error_x=dict(value=pos_rep[1], visible=True),
+                        error_y=dict(value=val_rep[1], visible=True),
+                        mode="markers",
+                        marker=dict(color="red", size=10),
+                        name="Mean ± std",
+                    ),
+                    secondary_y=True,
+                )
+                fig.update_xaxes(range=[2, 8])
+                self._show(fig_name)
+
+    def bond_angles(
+        self,
+        start: float = 0.0,
+        stop: float = 180.0,
+        plotting: bool = False,
+        mov_ave: Union[bool, int] = False,
+    ) -> None:
+        """Plot and store bond-angle distributions."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        for i in range(len(self.f_file)):
+            data = _core.parse_bond_angle(self.f_file[i] + self.f_bond_angle)
+            angle = np.array(data["Coord"])
+            prob = np.array(data["Count/Total"])
+
+            if mov_ave:
+                prob = pd.DataFrame(prob).ewm(span=mov_ave).mean().values.flatten()
+
+            if self.plotting or plotting:
+                fig = self._get_fig("bond angles")
+                fig.add_trace(go.Scatter(
+                    x=angle, y=prob,
+                    name=self.f_runs[i],
+                    line=dict(color=_color(i)),
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("bond angles")
+            fig.update_layout(
+                title="bond angles",
+                xaxis_title="angle (degrees)",
+                yaxis_title="Probability",
+                xaxis=dict(range=[start, stop]),
+            )
+            self._show("bond angles")
+
+    # ── transport properties ──────────────────────────────────────────────────
+
+    def viscosity(self, plotting: bool = False) -> None:
+        """Compute shear and bulk viscosity (Pa·s)."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        visc = np.zeros(len(self.f_file))
+        visc_bulk = np.zeros(len(self.f_file))
+
+        for i in range(len(self.f_file)):
+            data = _core.parse_octp_file(self.f_file[i] + self.f_visc)
+            t = np.array(data["Time"])
+            fact = 1e-3 * 1.01325e-7 / self.T[i]
+
+            msd_all = np.array(data["MSD_all"])
+            D, t_fit, fit = self.diff_calculator(t, msd_all)
+            visc[i] = D * fact
+
+            if self.plotting or plotting:
+                fig = self._get_fig("viscosity shear")
+                fig.add_trace(go.Scatter(
+                    x=t, y=np.abs(msd_all) * fact,
+                    mode="markers", name=self.f_runs[i],
+                    marker=dict(color=_color(i), size=4),
+                ))
+                fig.add_trace(go.Scatter(
+                    x=t_fit, y=fit * fact,
+                    mode="lines", showlegend=False,
+                    line=dict(color=_color(i), dash="dot"),
+                ))
+
+            msd_bulk = np.array(data["MSD_bulkvisc"])
+            D, t_fit, fit = self.diff_calculator(t, msd_bulk)
+            visc_bulk[i] = D * fact
+
+            if self.plotting or plotting:
+                fig = self._get_fig("viscosity bulk")
+                fig.add_trace(go.Scatter(
+                    x=t, y=np.abs(msd_bulk) * fact,
+                    mode="markers", name=self.f_runs[i],
+                    marker=dict(color=_color(i), size=4),
+                ))
+                fig.add_trace(go.Scatter(
+                    x=t_fit, y=fit * fact,
+                    mode="lines", showlegend=False,
+                    line=dict(color=_color(i), dash="dot"),
+                ))
+
+        if self.plotting or plotting:
+            for name in ("viscosity shear", "viscosity bulk"):
+                fig = self._get_fig(name)
+                fig.update_layout(
+                    title=name,
+                    xaxis_title="time (fs)",
+                    yaxis_title="MSD pressure fluctuations (Pa·s·fs)",
+                    xaxis_type="log",
+                    yaxis_type="log",
+                )
+                self._show(name)
+
+        self.visc = visc
+        self.results["Viscosity shear/[Pa*s]"] = self.repacking_results(visc)
+        self.results["Viscosity bulk/[Pa*s]"] = self.repacking_results(visc_bulk)
+
+    def thermal_conductivity(self, plotting: bool = False) -> None:
+        """Compute thermal conductivity (W/(m·K))."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        T_con = np.zeros(len(self.f_file))
+
+        for i in range(len(self.f_file)):
+            data = _core.parse_octp_file(self.f_file[i] + self.f_conT)
+            t = np.array(data["Time"])
+            msd_all = np.array(data["MSD_all"])
+            fact = 6.9477e4 / (self.T[i] ** 2)
+
+            D, t_fit, fit = self.diff_calculator(t, msd_all)
+            T_con[i] = D * fact
+
+            if self.plotting or plotting:
+                fig = self._get_fig("thermal conductivity")
+                fig.add_trace(go.Scatter(
+                    x=t, y=np.abs(msd_all) * fact,
+                    mode="markers", name=self.f_runs[i],
+                    marker=dict(color=_color(i), size=4),
+                ))
+                fig.add_trace(go.Scatter(
+                    x=t_fit, y=fit * fact,
+                    mode="lines", showlegend=False,
+                    line=dict(color=_color(i), dash="dot"),
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("thermal conductivity")
+            fig.update_layout(
+                title="thermal conductivity",
+                xaxis_title="time (fs)",
+                yaxis_title="MSD heat flux fluctuations (W·fs/m/K)",
+                xaxis_type="log",
+                yaxis_type="log",
+            )
+            self._show("thermal conductivity")
+
+        self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(T_con)
+
+    def self_diffusivity(
+        self,
+        YH_correction: bool = False,
+        box_size_check: bool = False,
+        plotting: bool = False,
+    ) -> None:
+        """Compute self-diffusion coefficients (m²/s) for every group."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        D_YH = np.zeros(len(self.f_file))
+        if YH_correction:
+            if not hasattr(self, "visc"):
+                self.viscosity()
+            xi = 2.837297
+            D_YH = xi * co.k * self.T / (6.0 * np.pi * self.visc * self.L)
+
+        A2m = 1e-10
+        fs2s = 1e-15
+
+        for j, group in enumerate(self.groups):
+            N = self.N_per_group[j]
+            D_s = np.zeros(len(self.f_file))
+
+            for i in range(len(self.f_file)):
+                data = _core.parse_octp_file(self.f_file[i] + self.f_Ds)
+                t = np.array(data["Time"])
+                selfdif = np.array(data[f"MSD__{group}"])
+
+                length = self.L[i] / A2m if box_size_check else 0.0
+                fact = A2m ** 2 / (N * fs2s)
+                D, t_fit, fit = self.diff_calculator(t, selfdif, m=length)
+                D_s[i] = D * fact + D_YH[i]
+
+                if self.plotting or plotting:
+                    fig_name = f"D_self {group}"
+                    fig = self._get_fig(fig_name)
+                    fig.add_trace(go.Scatter(
+                        x=t, y=selfdif * fact,
+                        mode="markers", name=self.f_runs[i],
+                        marker=dict(color=_color(i), size=4),
+                    ))
+                    fig.add_trace(go.Scatter(
+                        x=t_fit, y=fit * fact,
+                        mode="lines", showlegend=False,
+                        line=dict(color=_color(i), dash="dot"),
+                    ))
+
+            if self.plotting or plotting:
+                fig_name = f"D_self {group}"
+                fig = self._get_fig(fig_name)
+                fig.update_layout(
+                    title=fig_name,
+                    xaxis_title="time (fs)",
+                    yaxis_title=f"msd {group} (m²)",
+                    xaxis_type="log",
+                    yaxis_type="log",
+                )
+                self._show(fig_name)
+
+            label = (
+                f"Self diffusivity YH_cor {group}/[m^2/s]"
+                if YH_correction
+                else f"Self diffusivity {group}/[m^2/s]"
+            )
+            self.results[label] = self.repacking_results(D_s)
+
+    def onsager_coeff(
+        self,
+        box_size_check: bool = False,
+        plotting: bool = False,
+    ) -> None:
+        """Compute Onsager coefficients (m²/s) for all group pairs."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        N_tot = self.N_tot
+        A2m = 1e-10
+        fs2s = 1e-15
+
+        for i, g1 in enumerate(self.groups):
+            for jj in range(len(self.groups) - i):
+                g2 = self.groups[i + jj]
+                D_O = np.zeros(len(self.f_file))
+
+                for k in range(len(self.f_file)):
+                    data = _core.parse_octp_file(self.f_file[k] + self.f_DO)
+                    t = np.array(data["Time"])
+
+                    key = f"MSD__{g1}_{g2}"
+                    alt = f"MSD__{g2}_{g1}"
+                    if key in data:
+                        diff = np.array(data[key])
+                    elif alt in data:
+                        diff = np.array(data[alt])
+                    else:
+                        raise KeyError(
+                            f"Onsager column not found for {g1}-{g2}"
+                        )
+
+                    length = self.L[k] / A2m if box_size_check else 0.0
+                    fact = A2m ** 2 / (N_tot * fs2s)
+                    D, t_fit, fit = self.diff_calculator(t, diff, m=length)
+                    D_O[k] = D * fact
+
+                    if self.plotting or plotting:
+                        fig_name = f"D_Onsag {g1} {g2}"
+                        fig = self._get_fig(fig_name)
+                        fig.add_trace(go.Scatter(
+                            x=t, y=np.abs(diff) * fact,
+                            mode="markers", name=self.f_runs[k],
+                            marker=dict(color=_color(k), size=4),
+                        ))
+                        fig.add_trace(go.Scatter(
+                            x=t_fit, y=fit * fact,
+                            mode="lines", showlegend=False,
+                            line=dict(color=_color(k), dash="dot"),
+                        ))
+
+                if self.plotting or plotting:
+                    fig_name = f"D_Onsag {g1} {g2}"
+                    fig = self._get_fig(fig_name)
+                    fig.update_layout(
+                        title=fig_name,
+                        xaxis_title="time (fs)",
+                        yaxis_title=f"msd {g1} {g2} (m²)",
+                        xaxis_type="log",
+                        yaxis_type="log",
+                    )
+                    self._show(fig_name)
+
+                self.results[f"Onsager {g1}{g2}/[m^2/s]"] = self.repacking_results(D_O)
+
+    # ── output ────────────────────────────────────────────────────────────────
+
+    def store(
+        self,
+        location: Union[str, bool] = False,
+        name: str = "postprocessed",
+        for_excel: bool = False,
+    ) -> None:
+        """Save the results DataFrame to CSV (default) or Excel."""
+        if not location:
+            location = self.f_folder + "/"
+        if for_excel:
+            self.results.to_excel(str(location) + name + ".xlsx")
+        else:
+            self.results.to_csv(str(location) + name + ".csv", index=False)
+
+    # ── core numerical methods ────────────────────────────────────────────────
+
+    def diff_calculator(
+        self,
+        t: np.ndarray,
+        msd_in: np.ndarray,
+        m: Union[float, bool] = False,
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """Fit MSD data to extract a transport coefficient.
+
+        Thin wrapper around the Rust implementation.  Optionally warns when
+        the fitted MSD range is smaller than the simulation box (*m* is the
+        box length in Angstrom, passed as ``box_size_check``).
+        """
+        D, t_fit, fit = _core.diff_calculator(
+            t.tolist(), msd_in.tolist(),
+            self.margin, self.Minc, self.Mmax, self.er_max,
+        )
+        if m and not isinstance(m, bool) and not np.isnan(D):
+            msd_range = abs(float(msd_in[len(t_fit) - 1]) - float(msd_in[0]))
+            if msd_range < m ** 2:
+                print(
+                    "MSD fit is smaller than simulation box",
+                    msd_range, "versus", m ** 2,
+                )
+        return D, np.array(t_fit), np.array(fit)
+
+    def repacking_results(self, D_array: np.ndarray) -> list:
+        """Return [nanmean, nanstd, n_finite] for an array of transport properties."""
+        mean, std, n = _core.repacking_results(D_array.tolist())
+        return [mean, std, n]
+
+
+# ─── module-level helpers (mirror original API) ──────────────────────────────
+
+def local_maximum_finder(data: np.ndarray, search_start: int, n_maxi: int) -> int:
+    """Find the first local maximum in *data* starting from *search_start*."""
+    return _core.local_maximum_finder(data.tolist(), search_start, n_maxi)
+
+
+def read(datafile: str, export: str) -> pd.DataFrame:
+    """Read an OCTP MSD output file and return a DataFrame.
+
+    The *export* argument is accepted for API compatibility but is unused
+    (the Rust parser avoids temporary files entirely).
+    """
+    return pd.DataFrame(_core.parse_octp_file(datafile))
+
+
+def cond_NE(
+    octp_obj: PP_OCTP,
+    ion_names: list[str],
+    ion_charges: list[float],
+    YH_correction: bool = True,
+) -> None:
+    """Compute the Nernst–Einstein electrical conductivity (S/m)."""
+    N = [octp_obj.N_per_group[octp_obj.groups.index(n)] for n in ion_names]
+    V = unc.ufloat(
+        octp_obj.results["Volume/[m^3]"][0],
+        octp_obj.results["Volume/[m^3]"][1],
+    )
+    T = unc.ufloat(
+        octp_obj.results["Temperature/[K]"][0],
+        octp_obj.results["Temperature/[K]"][1],
+    )
+    cor = "YH_cor " if YH_correction else ""
+
+    sigma = unc.ufloat(0, 0)
+    for i, name in enumerate(ion_names):
+        key = f"Self diffusivity {cor}{name}/[m^2/s]"
+        Di = unc.ufloat(octp_obj.results[key][0], octp_obj.results[key][1])
+        sigma += Di * N[i] * (ion_charges[i] * co.e) ** 2 / (co.k * T * V)
+
+    octp_obj.results[f"E conduct NE{cor}/[S/m]"] = [
+        sigma.n, sigma.s, len(octp_obj.f_runs)
+    ]
+
+
+def cond_Ons(
+    octp_obj: PP_OCTP,
+    ion_names: list[str],
+    ion_charges: list[float],
+) -> None:
+    """Compute the Onsager electrical conductivity (S/m)."""
+    N = sum(octp_obj.N_per_group)
+    V = unc.ufloat(
+        octp_obj.results["Volume/[m^3]"][0],
+        octp_obj.results["Volume/[m^3]"][1],
+    )
+    T = unc.ufloat(
+        octp_obj.results["Temperature/[K]"][0],
+        octp_obj.results["Temperature/[K]"][1],
+    )
+    prefactor = co.e ** 2 * N / (co.k * T * V)
+
+    sigma = unc.ufloat(0, 0)
+    for i, (name_i, z_i) in enumerate(zip(ion_names, ion_charges)):
+        for j, (name_j, z_j) in enumerate(zip(ion_names, ion_charges)):
+            if j < i:
+                continue
+            key = f"Onsager {name_i}{name_j}/[m^2/s]"
+            alt = f"Onsager {name_j}{name_i}/[m^2/s]"
+            if key in octp_obj.results.columns:
+                row = octp_obj.results[key]
+            elif alt in octp_obj.results.columns:
+                row = octp_obj.results[alt]
+            else:
+                raise KeyError(f"Onsager coefficient not found: '{key}'")
+
+            Ons = unc.ufloat(row[0], row[1])
+            sig = Ons * z_i * z_j * prefactor
+            label = f"sig {name_i}{name_j}/[S/m]"
+            octp_obj.results[label] = [sig.n, sig.s, len(octp_obj.f_runs)]
+
+            if i == j:
+                sigma += sig
+            else:
+                sigma += 2 * sig
+
+    octp_obj.results["E conduct Ons/[S/m]"] = [
+        sigma.n, sigma.s, len(octp_obj.f_runs)
+    ]
