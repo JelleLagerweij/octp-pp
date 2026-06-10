@@ -387,6 +387,157 @@ fn diff_calculator(
     }
 }
 
+// ─── physical constants ───────────────────────────────────────────────────────
+
+const E_CHARGE: f64 = 1.602176634e-19; // elementary charge, C
+const K_BOLTZMANN: f64 = 1.380649e-23; // Boltzmann constant, J/K
+
+// ─── Laliberte (2007) density / viscosity models ─────────────────────────────
+
+/// Compute the density and molarity of an aqueous salt solution using the
+/// Laliberte (2007) model.
+///
+/// # Arguments
+/// * `t_k`       – temperatures in Kelvin
+/// * `m_mol_kg`  – molalities in mol/kg_water (same length as `t_k`)
+/// * `u_salt`    – molecular weight of the salt in g/mol
+/// * `c0`–`c4`   – Laliberte density fit parameters for the salt
+///
+/// # Returns
+/// `(rho, M)` where `rho` is density in kg/m³ and `M` is molarity in mol/L.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn laliberte_density(
+    t_k: Vec<f64>,
+    m_mol_kg: Vec<f64>,
+    u_salt: f64,
+    c0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    c4: f64,
+) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    if t_k.len() != m_mol_kg.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "T and m must have the same length",
+        ));
+    }
+    let n = t_k.len();
+    let mut rho = vec![0f64; n];
+    let mut molarity = vec![0f64; n];
+
+    for i in 0..n {
+        let tc = t_k[i] - 273.15; // °C
+        let m = m_mol_kg[i];
+        let ww = (m * u_salt) / (m * u_salt + 1000.0); // mass fraction of salt
+
+        // Kell (1975) water density polynomial
+        let rho_wat = (((((-2.8054253e-10 * tc + 1.0556302e-7) * tc - 4.6170461e-5) * tc
+            - 7.9870401e-3)
+            * tc
+            + 16.945176)
+            * tc
+            + 999.83952)
+            / (1.0 + 0.01687985 * tc);
+
+        let appvol = (ww + c2 + c3 * tc)
+            / ((c0 * ww + c1) * (1e-6 * (tc + c4).powi(2)).exp());
+
+        rho[i] = 1.0 / (ww * appvol + (1.0 - ww) / rho_wat);
+        // M [mol/L]: wW [g_salt/g_soln] * rho [kg/m³] / u_salt [g/mol]
+        // = 1000 g_salt/m³ * mol/g_salt = mol/L (since 1 m³ = 1000 L)
+        molarity[i] = ww * rho[i] / u_salt;
+    }
+
+    Ok((rho, molarity))
+}
+
+/// Compute the dynamic viscosity of an aqueous salt solution using the
+/// Laliberte (2007) model.
+///
+/// # Arguments
+/// * `t_k`       – temperatures in Kelvin
+/// * `m_mol_kg`  – molalities in mol/kg_water
+/// * `u_salt`    – molecular weight of the salt in g/mol
+/// * `v1`–`v6`   – Laliberte viscosity fit parameters for the salt
+///
+/// # Returns
+/// Viscosity in Pa·s.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn laliberte_viscosity(
+    t_k: Vec<f64>,
+    m_mol_kg: Vec<f64>,
+    u_salt: f64,
+    v1: f64,
+    v2: f64,
+    v3: f64,
+    v4: f64,
+    v5: f64,
+    v6: f64,
+) -> PyResult<Vec<f64>> {
+    if t_k.len() != m_mol_kg.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "T and m must have the same length",
+        ));
+    }
+    let n = t_k.len();
+    let mut result = vec![0f64; n];
+
+    for i in 0..n {
+        let tc = t_k[i] - 273.15;
+        let m = m_mol_kg[i];
+        let ww = (m * u_salt) / (m * u_salt + 1000.0);
+
+        // Laliberte water viscosity fit (mPa·s, no final unit conversion yet)
+        let visc_wat =
+            (tc + 245.9996) / ((0.055943 * tc + 5.284245) * tc + 137.3664);
+
+        let visc_sol =
+            ((v1 * ww.powf(v2) + v3) / (tc * v4 + 1.0)).exp() / (v5 * ww.powf(v6) + 1.0);
+
+        // Combined viscosity (mPa·s → Pa·s via ×1e-3)
+        result[i] = visc_sol.powf(ww) * visc_wat.powf(1.0 - ww) * 1e-3;
+    }
+
+    Ok(result)
+}
+
+// ─── biased random-walk utilities ────────────────────────────────────────────
+
+/// Compute the mean time between proton-transfer reactions τ (s) by comparing
+/// the experimental conductivity to the MD conductivity.
+///
+/// # Arguments
+/// * `sig_exp`      – experimental conductivity in S/m
+/// * `sig_md`       – MD conductivity in S/m
+/// * `t_k`          – temperature in K
+/// * `l_box`        – simulation box length in m
+/// * `n`            – number of hopping particles
+/// * `hop_distance` – average hop distance in m
+#[pyfunction]
+fn tau_calculator(
+    sig_exp: f64,
+    sig_md: f64,
+    t_k: f64,
+    l_box: f64,
+    n: f64,
+    hop_distance: f64,
+) -> f64 {
+    (hop_distance.powi(2) * E_CHARGE.powi(2) * n)
+        / (6.0 * K_BOLTZMANN * t_k * l_box.powi(3) * (sig_exp - sig_md))
+}
+
+/// Compute the diffusion-coefficient adjustment from a hop lifetime τ.
+///
+/// # Arguments
+/// * `tau`       – mean hop lifetime in s
+/// * `delta_hop` – hop distance in m
+#[pyfunction]
+fn diffusion_adjustment(tau: f64, delta_hop: f64) -> f64 {
+    delta_hop.powi(2) / (6.0 * tau)
+}
+
 // ─── module ──────────────────────────────────────────────────────────────────
 
 #[pymodule]
@@ -399,5 +550,9 @@ fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(local_maximum_finder, m)?)?;
     m.add_function(wrap_pyfunction!(repacking_results, m)?)?;
     m.add_function(wrap_pyfunction!(diff_calculator, m)?)?;
+    m.add_function(wrap_pyfunction!(laliberte_density, m)?)?;
+    m.add_function(wrap_pyfunction!(laliberte_viscosity, m)?)?;
+    m.add_function(wrap_pyfunction!(tau_calculator, m)?)?;
+    m.add_function(wrap_pyfunction!(diffusion_adjustment, m)?)?;
     Ok(())
 }

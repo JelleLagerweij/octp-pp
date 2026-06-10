@@ -44,6 +44,12 @@ class PP_OCTP:
     plotting:
         When ``True`` every method that supports it will create and display
         an interactive Plotly figure.
+    figures:
+        Optional shared figure dictionary.  Pass the same dict to multiple
+        ``PP_OCTP`` instances so that their traces are accumulated into the
+        same Plotly figures — replicating the matplotlib global-figure
+        behaviour of the original class.  If omitted a fresh dict is created
+        for this instance.
     """
 
     def __init__(
@@ -53,6 +59,7 @@ class PP_OCTP:
         groups: list[str],
         dt: float = 1.0,
         plotting: bool = False,
+        figures: dict | None = None,
     ) -> None:
         self.f_folder = folder
         self.f_runs = list(f_runs)
@@ -69,8 +76,10 @@ class PP_OCTP:
 
         self.mandatory_ran = False
 
-        # Plotly figures stored by name so the caller can access them later.
-        self.figures: dict[str, go.Figure] = {}
+        # Shared or private figure registry.  Pass the same dict to multiple
+        # instances to accumulate traces across materials (mirrors matplotlib's
+        # global plt.figure('name') behaviour).
+        self.figures: dict[str, go.Figure] = {} if figures is None else figures
 
     # ── configuration ────────────────────────────────────────────────────────
 
