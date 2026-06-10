@@ -23,6 +23,7 @@
 !*.lmp
 !*.in
 !*.json
+!*.jsonl
 !*.txt
 !*.txt2d
 !*.md
