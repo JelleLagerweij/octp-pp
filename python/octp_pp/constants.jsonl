@@ -1,0 +1,5 @@
+{"name": "MOLECULAR_WEIGHTS", "value": {"KOH": 56.1056, "NAOH": 39.9971, "HCL": 36.4609, "NASCN": 81.072, "WAT": 18.01528}}
+{"name": "ION_CHARGES", "value": {"K": 1, "NA": 1, "OH": -1, "H3O": 1, "H": 1, "CL": -1, "SCN": -1}}
+{"name": "DELTA_HOP", "value": 2.46e-10}
+{"name": "Q_BACK", "value": {"OH": 0.4, "H3O": 0.652}}
+{"name": "REACTION_SITES", "value": {"OH": 4, "H3O": 3}}
