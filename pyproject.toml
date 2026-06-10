@@ -10,7 +10,7 @@ description = "Post-processing toolkit for OCTP LAMMPS molecular-dynamics output
 readme = "README.md"
 license = {text = "MIT"}
 authors = [
-    {name = "Jelle", email = "rajudarshan1997@gmail.com"},
+    {name = "V. Jelle Lagerweij", email = "v.j.lagerweij@tudelft.nl"},
 ]
 keywords = [
     "lammps",
@@ -42,8 +42,8 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/your-username/octp-pp"
-"Bug Tracker" = "https://github.com/your-username/octp-pp/issues"
+Repository = "https://github.com/JelleLagerweij/octp-pp"
+"Bug Tracker" = "https://github.com/JelleLagerweij/octp-pp/issues"
 
 [tool.maturin]
 python-source = "python"
