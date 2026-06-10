@@ -1,0 +1,11 @@
+[package]
+name = "octp-pp"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "my_package"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28", features = ["extension-module"] }
