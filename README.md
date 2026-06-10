@@ -20,7 +20,7 @@ pip install octp-pp
 ### From source
 
 ```bash
-git clone https://github.com/your-username/octp-pp
+git clone https://github.com/JelleLagerweij/octp-pp
 cd octp-pp
 pip install maturin
 maturin develop            # debug build  (fast compile, slower runtime)
@@ -75,17 +75,17 @@ All functions are vectorised and delegate to the Rust core.
 
 | Function | Model | Output |
 |---|---|---|
-| `statepoint_Laliberte(T, m, salt, fits)` | Laliberte (2007) | density (kg/m³), molarity (mol/L) |
+| `statepoint_Laliberte(T, m, salt, fits)` | Laliberte (2004) | density (kg/m³), molarity (mol/L) |
 | `viscosity_Laliberte(T, m, salt, fits)` | Laliberte (2007) | dynamic viscosity (Pa·s) |
-| `dewane_conductivity(T, m, salt, ...)` | Dewane (2000) | conductivity (S/m) |
-| `KOH_conductivity_Gilliam_combined(T, m, salt, fits)` | Gilliam (2007) | conductivity (S/m) |
+| `dewane_conductivity(T, m, salt, ...)` | Dewane and Hammer | conductivity (S/m) |
+| `KOH_conductivity_Gilliam_combined(T, m, salt, fits)` | Gilliam | conductivity (S/m) |
 | `molarity_to_molality(c, T, salt, fits)` | Brent–Dekker root finder | molality (mol/kg) |
 | `molality_to_mass_fraction(m, salt)` | exact | mass fraction |
 | `mass_fraction_to_molality(w, salt)` | exact | molality (mol/kg) |
 | `molality_to_mol_fraction(m, solvent)` | exact | mole fraction |
 | `mol_fraction_to_molality(x, solvent)` | exact | molality (mol/kg) |
-| `tau_calculator(sig_exp, sig_MD, T, L, N, δ)` | BRW | lifetime τ (s) |
-| `diffusion_adjustment(tau)` | BRW | D_hop (m²/s) |
+| `tau_calculator(sig_exp, sig_MD, T, L, N, δ)` | Lagerweij | lifetime τ (s) |
+| `diffusion_adjustment(tau)` | Lagerweij | D_hop (m²/s) |
 
 Fit parameters are stored in a user-provided JSON file (see `test/fits_laliberte.json` for the expected structure).
 
@@ -136,15 +136,6 @@ All optional methods call `mandatory_properties()` automatically if it has not y
 | `read(datafile, export)` | Read OCTP MSD file → DataFrame |
 | `local_maximum_finder(data, start, n)` | First local maximum in g(r) |
 
-## References
-
-- Laliberte, M. (2007). *J. Chem. Eng. Data*, **52**(2), 321–335. [DOI:10.1021/je0604075](https://doi.org/10.1021/je0604075)
-- Laliberte, M. (2007). *J. Chem. Eng. Data*, **52**(2), 321–335. (viscosity)
-- Dewane, E. J. (2000). *J. Chem. Eng. Data*, **45**, 656–681.
-- Gilliam, O. R. et al. (2007). *Int. J. Hydrogen Energy*, **32**, 359–364.
-- Lagerweij, N. et al. (2025). *J. Phys. Chem. B*. (DELTA_HOP / Q_BACK / REACTION_SITES for OH⁻)
-- Fischer, S. A. et al. (2018). *Chem. Sci.*, **9**, 7628. (H₃O⁺ parameters)
-- Yeh, I.-C. & Hummer, G. (2004). *J. Phys. Chem. B*, **108**, 15873. (YH finite-size correction)
 
 ## License
 
