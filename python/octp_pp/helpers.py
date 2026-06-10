@@ -112,6 +112,38 @@ def _apply_updates(updates: dict) -> None:
 load_constants()
 
 
+def export_constants(dest: str | Path | None = None) -> Path:
+    """Copy the bundled ``constants.jsonl`` to *dest* (default: current working directory).
+
+    Use this to obtain an editable copy of the default constants, then reload
+    with :func:`load_constants`::
+
+        import octp_pp
+        octp_pp.export_constants()          # writes constants.jsonl to CWD
+        # edit the file …
+        octp_pp.load_constants("constants.jsonl")
+
+    Parameters
+    ----------
+    dest:
+        Destination path.  If a directory (or ``None``) the file is placed
+        there as ``constants.jsonl``.  If a file path, that exact name is used.
+
+    Returns
+    -------
+    Path
+        The path of the written file.
+    """
+    import shutil
+
+    target = Path(dest) if dest is not None else Path.cwd() / "constants.jsonl"
+    if target.is_dir():
+        target = target / "constants.jsonl"
+    shutil.copy2(_DEFAULT_CONSTANTS, target)
+    print(f"constants.jsonl written to {target}")
+    return target
+
+
 # ─── Laliberte (2007) density / viscosity ────────────────────────────────────
 
 def statepoint_Laliberte(

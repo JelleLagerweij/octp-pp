@@ -13,6 +13,7 @@ from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 
 from . import _octp_pp as _core
+from .helpers import export_constants, load_constants
 
 # ─── colour helpers (matches matplotlib tab10) ───────────────────────────────
 
