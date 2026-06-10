@@ -1,3 +1,4 @@
+use ndarray::{Array1, Zip};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::fs;
@@ -389,22 +390,129 @@ fn diff_calculator(
 
 // ─── physical constants ───────────────────────────────────────────────────────
 
-const E_CHARGE: f64 = 1.602176634e-19; // elementary charge, C
-const K_BOLTZMANN: f64 = 1.380649e-23; // Boltzmann constant, J/K
+const E_CHARGE: f64 = 1.602176634e-19;
+const K_BOLTZMANN: f64 = 1.380649e-23;
 
-// ─── Laliberte (2007) density / viscosity models ─────────────────────────────
+// ─── Brent–Dekker root finder ─────────────────────────────────────────────────
 
-/// Compute the density and molarity of an aqueous salt solution using the
-/// Laliberte (2007) model.
+/// Scalar Brent–Dekker root-finding algorithm (same convergence guarantee
+/// as scipy's `brentq`).
 ///
-/// # Arguments
-/// * `t_k`       – temperatures in Kelvin
-/// * `m_mol_kg`  – molalities in mol/kg_water (same length as `t_k`)
-/// * `u_salt`    – molecular weight of the salt in g/mol
-/// * `c0`–`c4`   – Laliberte density fit parameters for the salt
+/// Finds `x ∈ [a, b]` such that `f(x) ≈ 0`.  `f(a)` and `f(b)` must have
+/// opposite signs.  Returns `None` when the bracket condition is not met.
+fn brent_root<F>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Option<f64>
+where
+    F: Fn(f64) -> f64,
+{
+    let mut fa = f(a);
+    let mut fb = f(b);
+    if fa * fb > 0.0 {
+        return None; // not bracketed
+    }
+    // Keep |f(a)| ≥ |f(b)|  (b is always the better end-point)
+    if fa.abs() < fb.abs() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut fa, &mut fb);
+    }
+    let mut c = a;
+    let mut fc = fa;
+    let mut mflag = true;
+    let mut d = 0.0_f64;
+    let mut s;
+
+    for _ in 0..max_iter {
+        if fb.abs() <= tol || (b - a).abs() <= tol {
+            return Some(b);
+        }
+        if fa != fc && fb != fc {
+            // Inverse quadratic interpolation
+            s = a * fb * fc / ((fa - fb) * (fa - fc))
+              + b * fa * fc / ((fb - fa) * (fb - fc))
+              + c * fa * fb / ((fc - fa) * (fc - fb));
+        } else {
+            s = b - fb * (b - a) / (fb - fa); // secant step
+        }
+        let mid = (3.0 * a + b) / 4.0;
+        let cond1 = !((mid < s && s < b) || (b < s && s < mid));
+        let cond2 =  mflag && (s - b).abs() >= (b - c).abs() * 0.5;
+        let cond3 = !mflag && (s - b).abs() >= (c - d).abs() * 0.5;
+        let cond4 =  mflag && (b - c).abs() < tol;
+        let cond5 = !mflag && (c - d).abs() < tol;
+        if cond1 || cond2 || cond3 || cond4 || cond5 {
+            s = (a + b) * 0.5; // fall back to bisection
+            mflag = true;
+        } else {
+            mflag = false;
+        }
+        let fs = f(s);
+        d = c;
+        c = b;
+        fc = fb;
+        if fa * fs < 0.0 {
+            b = s;
+            fb = fs;
+        } else {
+            a = s;
+            fa = fs;
+        }
+        if fa.abs() < fb.abs() {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut fa, &mut fb);
+        }
+    }
+    Some(b) // best estimate after max_iter
+}
+
+// ─── internal scalar helpers ──────────────────────────────────────────────────
+
+/// Kell (1975) water density in kg/m³ as a function of temperature in °C.
+#[inline]
+fn kell_water_density(tc: f64) -> f64 {
+    (((((-2.8054253e-10 * tc + 1.0556302e-7) * tc - 4.6170461e-5) * tc
+        - 7.9870401e-3)
+        * tc
+        + 16.945176)
+        * tc
+        + 999.83952)
+        / (1.0 + 0.01687985 * tc)
+}
+
+/// Salt mass fraction from molality (mol/kg water) and MW (g/mol).
+#[inline]
+fn ww_from_molality(m: f64, u_salt: f64) -> f64 {
+    (m * u_salt) / (m * u_salt + 1000.0)
+}
+
+/// Laliberte (2007) solution density (kg/m³) for a single (tc [°C], ww) point.
+#[inline]
+fn laliberte_rho_scalar(tc: f64, ww: f64, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) -> f64 {
+    let rho_wat = kell_water_density(tc);
+    let appvol =
+        (ww + c2 + c3 * tc) / ((c0 * ww + c1) * (1e-6 * (tc + c4).powi(2)).exp());
+    1.0 / (ww * appvol + (1.0 - ww) / rho_wat)
+}
+
+/// Dewane molar-conductivity polynomial Λ(c).
+/// Coefficients order: [L0, S, e, A, B, C, D, E, F, G].
+#[inline]
+fn dewane_poly(p: &[f64], c: f64) -> f64 {
+    p[0] - p[1] * c.sqrt()
+        + p[2] * c * c.log10()
+        + p[3] * c
+        + p[4] * c.powf(1.5)
+        + p[5] * c * c
+        + p[6] * c.powf(2.5)
+        + p[7] * c * c * c
+        + p[8] * c * c * c * c
+        + p[9] * c * c * c * c * c
+}
+
+// ─── Laliberte (2007) density / viscosity ────────────────────────────────────
+
+/// Density (kg/m³) and molarity (mol/L) of a salt solution via Laliberte (2007).
 ///
-/// # Returns
-/// `(rho, M)` where `rho` is density in kg/m³ and `M` is molarity in mol/L.
+/// Arrays `t_k` and `m_mol_kg` must have the same length.
+/// `c0`–`c4` are the Laliberte density fit parameters.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn laliberte_density(
@@ -422,47 +530,29 @@ fn laliberte_density(
             "T and m must have the same length",
         ));
     }
-    let n = t_k.len();
-    let mut rho = vec![0f64; n];
-    let mut molarity = vec![0f64; n];
+    let t = Array1::from(t_k);
+    let m = Array1::from(m_mol_kg);
+    let n = t.len();
+    let mut rho = Array1::<f64>::zeros(n);
+    let mut molarity = Array1::<f64>::zeros(n);
 
-    for i in 0..n {
-        let tc = t_k[i] - 273.15; // °C
-        let m = m_mol_kg[i];
-        let ww = (m * u_salt) / (m * u_salt + 1000.0); // mass fraction of salt
+    Zip::from(&mut rho)
+        .and(&mut molarity)
+        .and(&t)
+        .and(&m)
+        .for_each(|r, mol, &ti, &mi| {
+            let tc = ti - 273.15;
+            let ww = ww_from_molality(mi, u_salt);
+            *r = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
+            *mol = ww * *r / u_salt; // mol/L: (g_salt/g_soln)*(g_soln/L)/(g_salt/mol)
+        });
 
-        // Kell (1975) water density polynomial
-        let rho_wat = (((((-2.8054253e-10 * tc + 1.0556302e-7) * tc - 4.6170461e-5) * tc
-            - 7.9870401e-3)
-            * tc
-            + 16.945176)
-            * tc
-            + 999.83952)
-            / (1.0 + 0.01687985 * tc);
-
-        let appvol = (ww + c2 + c3 * tc)
-            / ((c0 * ww + c1) * (1e-6 * (tc + c4).powi(2)).exp());
-
-        rho[i] = 1.0 / (ww * appvol + (1.0 - ww) / rho_wat);
-        // M [mol/L]: wW [g_salt/g_soln] * rho [kg/m³] / u_salt [g/mol]
-        // = 1000 g_salt/m³ * mol/g_salt = mol/L (since 1 m³ = 1000 L)
-        molarity[i] = ww * rho[i] / u_salt;
-    }
-
-    Ok((rho, molarity))
+    Ok((rho.into_raw_vec_and_offset().0, molarity.into_raw_vec_and_offset().0))
 }
 
-/// Compute the dynamic viscosity of an aqueous salt solution using the
-/// Laliberte (2007) model.
+/// Dynamic viscosity (Pa·s) of a salt solution via Laliberte (2007).
 ///
-/// # Arguments
-/// * `t_k`       – temperatures in Kelvin
-/// * `m_mol_kg`  – molalities in mol/kg_water
-/// * `u_salt`    – molecular weight of the salt in g/mol
-/// * `v1`–`v6`   – Laliberte viscosity fit parameters for the salt
-///
-/// # Returns
-/// Viscosity in Pa·s.
+/// `v1`–`v6` are the Laliberte viscosity fit parameters.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn laliberte_viscosity(
@@ -481,40 +571,230 @@ fn laliberte_viscosity(
             "T and m must have the same length",
         ));
     }
-    let n = t_k.len();
-    let mut result = vec![0f64; n];
+    let t = Array1::from(t_k);
+    let m = Array1::from(m_mol_kg);
+    let n = t.len();
+    let mut result = Array1::<f64>::zeros(n);
 
-    for i in 0..n {
-        let tc = t_k[i] - 273.15;
-        let m = m_mol_kg[i];
-        let ww = (m * u_salt) / (m * u_salt + 1000.0);
+    Zip::from(&mut result)
+        .and(&t)
+        .and(&m)
+        .for_each(|r, &ti, &mi| {
+            let tc = ti - 273.15;
+            let ww = ww_from_molality(mi, u_salt);
+            let visc_wat = (tc + 245.9996) / ((0.055943 * tc + 5.284245) * tc + 137.3664);
+            let visc_sol =
+                ((v1 * ww.powf(v2) + v3) / (tc * v4 + 1.0)).exp() / (v5 * ww.powf(v6) + 1.0);
+            *r = visc_sol.powf(ww) * visc_wat.powf(1.0 - ww) * 1e-3; // Pa·s
+        });
 
-        // Laliberte water viscosity fit (mPa·s, no final unit conversion yet)
-        let visc_wat =
-            (tc + 245.9996) / ((0.055943 * tc + 5.284245) * tc + 137.3664);
+    Ok(result.into_raw_vec_and_offset().0)
+}
 
-        let visc_sol =
-            ((v1 * ww.powf(v2) + v3) / (tc * v4 + 1.0)).exp() / (v5 * ww.powf(v6) + 1.0);
 
-        // Combined viscosity (mPa·s → Pa·s via ×1e-3)
-        result[i] = visc_sol.powf(ww) * visc_wat.powf(1.0 - ww) * 1e-3;
+// ─── Dewane conductivity ──────────────────────────────────────────────────────
+
+/// Evaluate the Dewane segmented molar-conductivity polynomial and return
+/// electrical conductivity in S/m.
+///
+/// # Arguments
+/// * `c`      – molarity values in mol/L (same length as the desired output)
+/// * `limits` – 5 concentration limits defining 4 contiguous segments
+/// * `coeffs` – 40 polynomial coefficients, row-major:
+///              4 segments × 10 coefficients each [L0, S, e, A, B, C, D, E, F, G]
+///
+/// # Returns
+/// σ = Λ(c) × c / 10  in S/m.
+#[pyfunction]
+fn dewane_eval(c: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<f64>> {
+    if limits.len() != 5 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "limits must have exactly 5 values (defining 4 segments)",
+        ));
+    }
+    if coeffs.len() != 40 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "coeffs must have exactly 40 values (4 segments × 10 coefficients)",
+        ));
+    }
+    let c_arr = Array1::from(c);
+    let n = c_arr.len();
+    let mut result = Array1::<f64>::zeros(n);
+
+    for (s, &ci) in result.iter_mut().zip(c_arr.iter()) {
+        let mut found = false;
+        for seg in 0..4usize {
+            if limits[seg] < ci && ci <= limits[seg + 1] {
+                let p = &coeffs[seg * 10..(seg + 1) * 10];
+                *s = dewane_poly(p, ci) * ci / 10.0;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "concentration {ci:.4e} mol/L is outside Dewane bounds \
+                 [{:.4e}, {:.4e}]",
+                limits[0], limits[4]
+            )));
+        }
     }
 
-    Ok(result)
+    Ok(result.into_raw_vec_and_offset().0)
+}
+
+// ─── KOH Gilliam combined conductivity ───────────────────────────────────────
+
+/// Electrical conductivity of a KOH solution (S/m) using the Gilliam combined
+/// model (below 80 °C: Gilliam low-T polynomial of molarity; above 80 °C:
+/// Gilliam high-T polynomial of mass-fraction percentage).
+///
+/// The low-temperature branch computes molarity internally via the Laliberte
+/// density model using the supplied parameters `c0`–`c4`.
+///
+/// All arrays must have the same length.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn koh_gilliam_eval(
+    t_k: Vec<f64>,
+    m_mol_kg: Vec<f64>,
+    u_salt: f64,
+    c0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    c4: f64,
+) -> PyResult<Vec<f64>> {
+    if t_k.len() != m_mol_kg.len() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "T and m must have the same length",
+        ));
+    }
+    const T_THRESHOLD: f64 = 273.15 + 80.0;
+
+    let t = Array1::from(t_k);
+    let m = Array1::from(m_mol_kg);
+    let n = t.len();
+    let mut result = Array1::<f64>::zeros(n);
+
+    Zip::from(&mut result)
+        .and(&t)
+        .and(&m)
+        .for_each(|r, &ti, &mi| {
+            let ww = ww_from_molality(mi, u_salt);
+            let sig_cm = if ti < T_THRESHOLD {
+                // Low-T: Gilliam polynomial in molarity M [mol/L]
+                let tc = ti - 273.15;
+                let rho = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
+                let big_m = ww * rho / u_salt; // mol/L
+                const A: f64 = -2.041;
+                const B: f64 = -0.0028;
+                const C: f64 = 0.005332;
+                const D: f64 = 207.2;
+                const E: f64 = 0.001043;
+                const F: f64 = -3e-7;
+                A * big_m
+                    + B * big_m * big_m
+                    + C * big_m * ti
+                    + D * big_m / ti
+                    + E * big_m * big_m * big_m
+                    + F * (ti * big_m).powi(2)
+            } else {
+                // High-T: Gilliam polynomial in mass-fraction percentage w%
+                let w_pct = ww * 100.0;
+                const A: f64 = 2.2204e-3;
+                const B: f64 = -1.3077e-3;
+                const C: f64 = 3.3647e-4;
+                const D: f64 = -10.7021;
+                const E: f64 = 7.0101e-6;
+                const F: f64 = -3.2033e-9;
+                A * w_pct
+                    + B * w_pct * w_pct
+                    + C * w_pct * ti
+                    + D * w_pct / ti
+                    + E * w_pct * w_pct * w_pct
+                    + F * (ti * w_pct).powi(2)
+            };
+            *r = sig_cm * 1e2; // S/cm → S/m
+        });
+
+    Ok(result.into_raw_vec_and_offset().0)
+}
+
+// ─── molarity → molality inversion ───────────────────────────────────────────
+
+/// Convert molarity values (mol/L) to molality (mol/kg water) by numerically
+/// inverting the Laliberte density model via the Brent–Dekker algorithm.
+///
+/// Each element is solved independently; convergence is O(log((hi-lo)/tol))
+/// iterations — typically 40–60 for `tol = 1e-10`.
+///
+/// # Arguments
+/// * `c`        – molarity values in mol/L
+/// * `t_k`      – temperature in K (scalar, shared across all elements)
+/// * `u_salt`   – molecular weight of the salt in g/mol
+/// * `c0`–`c4` – Laliberte density fit parameters
+/// * `tol`      – absolute tolerance on molality (default: 1e-10 mol/kg)
+/// * `max_iter` – maximum Brent iterations per element (default: 200)
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn molarity_to_molality(
+    c: Vec<f64>,
+    t_k: f64,
+    u_salt: f64,
+    c0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    c4: f64,
+    tol: f64,
+    max_iter: usize,
+) -> PyResult<Vec<f64>> {
+    let tc = t_k - 273.15;
+    let c_arr = Array1::from(c);
+    let n = c_arr.len();
+    let mut result = Array1::<f64>::zeros(n);
+
+    for (r, &c_val) in result.iter_mut().zip(c_arr.iter()) {
+        if c_val <= 0.0 {
+            *r = 0.0;
+            continue;
+        }
+        // Residual: M(m) - c_val, where M is the Laliberte molarity
+        let residual = |m: f64| -> f64 {
+            let ww = ww_from_molality(m, u_salt);
+            let rho = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
+            ww * rho / u_salt - c_val
+        };
+
+        // Lower bracket: m → 0  ⟹  M → 0  ⟹  residual < 0
+        let lo = 1e-12_f64;
+
+        // Upper bracket: expand until M(m) > c_val
+        let mut hi = c_val.max(1.0) * 2.0;
+        let mut n_expand = 0usize;
+        while residual(hi) < 0.0 && n_expand < 64 {
+            hi *= 2.0;
+            n_expand += 1;
+        }
+
+        *r = brent_root(residual, lo, hi, tol, max_iter).ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "molarity_to_molality: could not bracket root for \
+                 c = {c_val:.4e} mol/L at T = {t_k:.2} K"
+            ))
+        })?;
+    }
+
+    Ok(result.into_raw_vec_and_offset().0)
 }
 
 // ─── biased random-walk utilities ────────────────────────────────────────────
 
-/// Compute the mean time between proton-transfer reactions τ (s) by comparing
-/// the experimental conductivity to the MD conductivity.
+/// Mean time between proton-transfer events τ (s).
 ///
-/// # Arguments
-/// * `sig_exp`      – experimental conductivity in S/m
-/// * `sig_md`       – MD conductivity in S/m
-/// * `t_k`          – temperature in K
-/// * `l_box`        – simulation box length in m
-/// * `n`            – number of hopping particles
-/// * `hop_distance` – average hop distance in m
+/// Derived from the difference between experimental and MD conductivity:
+/// τ = δ² e² N / (6 k T L³ Δσ)
 #[pyfunction]
 fn tau_calculator(
     sig_exp: f64,
@@ -528,15 +808,59 @@ fn tau_calculator(
         / (6.0 * K_BOLTZMANN * t_k * l_box.powi(3) * (sig_exp - sig_md))
 }
 
-/// Compute the diffusion-coefficient adjustment from a hop lifetime τ.
-///
-/// # Arguments
-/// * `tau`       – mean hop lifetime in s
-/// * `delta_hop` – hop distance in m
+/// Diffusion-coefficient adjustment D_hop = δ² / (6τ) in m²/s.
 #[pyfunction]
 fn diffusion_adjustment(tau: f64, delta_hop: f64) -> f64 {
     delta_hop.powi(2) / (6.0 * tau)
 }
+
+
+// ─── concentration conversions ────────────────────────────────────────────────
+
+/// Mass fraction (or %, if divided by 100 beforehand) → molality in mol/kg.
+/// `u_salt` is the molecular weight of the salt in g/mol.
+#[pyfunction]
+fn mass_fraction_to_molality(w: Vec<f64>, u_salt: f64) -> Vec<f64> {
+    let u = u_salt / 1000.0; // g/mol → kg/mol
+    Array1::from(w)
+        .mapv(|wi| wi / ((1.0 - wi) * u))
+        .into_raw_vec_and_offset()
+        .0
+}
+
+/// Molality (mol/kg) → mass fraction [0, 1].
+/// `u_salt` is the molecular weight of the salt in g/mol.
+#[pyfunction]
+fn molality_to_mass_fraction(m: Vec<f64>, u_salt: f64) -> Vec<f64> {
+    let u = u_salt / 1000.0;
+    Array1::from(m)
+        .mapv(|mi| 1.0 / (1.0 + 1.0 / (mi * u)))
+        .into_raw_vec_and_offset()
+        .0
+}
+
+/// Mole fraction of solute → molality (mol/kg solvent).
+/// `u_solvent` is the molecular weight of the solvent in g/mol.
+#[pyfunction]
+fn mol_fraction_to_molality(x: Vec<f64>, u_solvent: f64) -> Vec<f64> {
+    let u = u_solvent / 1000.0;
+    Array1::from(x)
+        .mapv(|xi| xi / (u * (1.0 - xi)))
+        .into_raw_vec_and_offset()
+        .0
+}
+
+/// Molality (mol/kg) → mole fraction of solute.
+/// `u_solvent` is the molecular weight of the solvent in g/mol.
+#[pyfunction]
+fn molality_to_mol_fraction(m: Vec<f64>, u_solvent: f64) -> Vec<f64> {
+    let u = u_solvent / 1000.0;
+    Array1::from(m)
+        .mapv(|mi| 1.0 / (1.0 + 1.0 / (mi * u)))
+        .into_raw_vec_and_offset()
+        .0
+}
+
 
 // ─── module ──────────────────────────────────────────────────────────────────
 
@@ -552,6 +876,13 @@ fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diff_calculator, m)?)?;
     m.add_function(wrap_pyfunction!(laliberte_density, m)?)?;
     m.add_function(wrap_pyfunction!(laliberte_viscosity, m)?)?;
+    m.add_function(wrap_pyfunction!(mass_fraction_to_molality, m)?)?;
+    m.add_function(wrap_pyfunction!(molality_to_mass_fraction, m)?)?;
+    m.add_function(wrap_pyfunction!(mol_fraction_to_molality, m)?)?;
+    m.add_function(wrap_pyfunction!(molality_to_mol_fraction, m)?)?;
+    m.add_function(wrap_pyfunction!(dewane_eval, m)?)?;
+    m.add_function(wrap_pyfunction!(koh_gilliam_eval, m)?)?;
+    m.add_function(wrap_pyfunction!(molarity_to_molality, m)?)?;
     m.add_function(wrap_pyfunction!(tau_calculator, m)?)?;
     m.add_function(wrap_pyfunction!(diffusion_adjustment, m)?)?;
     Ok(())

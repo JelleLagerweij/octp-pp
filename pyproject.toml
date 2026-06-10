@@ -6,7 +6,31 @@ build-backend = "maturin"
 name = "octp-pp"
 version = "0.1.0"
 requires-python = ">=3.9"
-description = "Post-processing tool for OCTP LAMMPS molecular dynamics output"
+description = "Post-processing toolkit for OCTP LAMMPS molecular-dynamics output"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Jelle", email = "rajudarshan1997@gmail.com"},
+]
+keywords = [
+    "lammps",
+    "molecular-dynamics",
+    "octp",
+    "transport-properties",
+    "post-processing",
+    "diffusion",
+    "conductivity",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
 dependencies = [
     "numpy>=1.20",
     "pandas>=1.3",
@@ -17,7 +41,14 @@ dependencies = [
     "h5py>=3.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/your-username/octp-pp"
+"Bug Tracker" = "https://github.com/your-username/octp-pp/issues"
+
 [tool.maturin]
 python-source = "python"
 module-name = "octp_pp._octp_pp"
 features = ["pyo3/extension-module"]
+profile = "release"
+# To build a debug version during development use: maturin develop
+# To build a release version during development use: maturin develop --release

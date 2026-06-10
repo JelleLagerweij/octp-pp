@@ -1,6 +1,6 @@
 """
 Helper functions for solution physical properties, concentration conversions,
-biased random-walk analysis, and experimental data readers.
+and experimental data readers.
 
 Global constants (MOLECULAR_WEIGHTS, ION_CHARGES, DELTA_HOP, Q_BACK,
 REACTION_SITES) are loaded from the bundled constants.jsonl at import time.
@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 import h5py as h5
 import numpy as np
 import pandas as pd
-import uncertainties as unc
 from scipy.optimize import fsolve
 
 from octp_pp import _octp_pp as _core
@@ -186,7 +185,12 @@ def dewane_conductivity(
     file_density: str,
     density_function=None,
 ) -> np.ndarray:
-    """Dewane polynomial conductivity model (S/m)."""
+    """Dewane segmented polynomial conductivity model (S/m).
+
+    JSON layout expected under ``data[SALT][temperature_C]``:
+    ``"concentration_limits"`` — 5 floats defining 4 molarity segments;
+    ``"fits"`` — list of 4 dicts with keys L0, S, e, A, B, C, D, E, F, G.
+    """
     if density_function is None:
         density_function = statepoint_Laliberte
 
@@ -194,42 +198,15 @@ def dewane_conductivity(
         data = json.load(f)
 
     temp = round(T - 273.15)
-    par = (
-        tuple(data[salt_name.upper()][f"{temp}"]["concentration_limits"]),
-        *data[salt_name.upper()][f"{temp}"]["fits"],
-    )
+    seg_data = data[salt_name.upper()][f"{temp}"]
+    limits = list(seg_data["concentration_limits"])  # 5 floats
 
-    _, c = density_function(T, m, salt_name, file_density)
+    _KEY_ORDER = ("L0", "S", "e", "A", "B", "C", "D", "E", "F", "G")
+    coeffs = [float(seg[k]) for seg in seg_data["fits"] for k in _KEY_ORDER]
 
-    def _poly(p, c_i):
-        return (
-            p["L0"]
-            - p["S"] * c_i ** 0.5
-            + p["e"] * c_i * np.log10(c_i)
-            + p["A"] * c_i
-            + p["B"] * c_i ** 1.5
-            + p["C"] * c_i ** 2
-            + p["D"] * c_i ** 2.5
-            + p["E"] * c_i ** 3
-            + p["F"] * c_i ** 4
-            + p["G"] * c_i ** 5
-        )
-
-    def _eval_one(c_i):
-        lims = par[0]
-        for seg in range(1, 5):
-            if lims[seg - 1] < c_i <= lims[seg]:
-                return _poly(par[seg], c_i)
-        raise ValueError(
-            f"Concentration {c_i:.4g} mol/L out of Dewane bounds "
-            f"[{lims[0]}, {lims[4]}]"
-        )
-
-    try:
-        sig = np.array([_eval_one(c_i) for c_i in c])
-        return sig * c / 10
-    except TypeError:
-        return _eval_one(float(c)) * float(c) / 10
+    m_arr = np.atleast_1d(np.asarray(m, dtype=float))
+    _, c = density_function(T, m_arr, salt_name, file_density)
+    return np.asarray(_core.dewane_eval(c.tolist(), limits, coeffs))
 
 
 def KOH_conductivity_Gilliam_combined(
@@ -241,43 +218,21 @@ def KOH_conductivity_Gilliam_combined(
 ) -> np.ndarray:
     """Gilliam combined conductivity model for KOH (S/m).
 
-    Uses different polynomial fits below and above 80 °C.
+    Uses Laliberte density below 80 °C (polynomial in molarity) and a
+    mass-fraction polynomial above 80 °C.  The ``density_function`` argument
+    is accepted for API compatibility but ignored — the Laliberte parameters
+    are read from *file_density* directly and passed to the Rust kernel.
     """
-    if density_function is None:
-        density_function = statepoint_Laliberte
+    key = salt_name.upper()
+    u_salt = MOLECULAR_WEIGHTS[key]
 
-    T_threshold = 273.15 + 80.0
+    with open(file_density) as f:
+        p = json.load(f)[key]["density"]
 
-    if np.isscalar(T):
-        if T < T_threshold:
-            a, b, c_, d, e, f = -2.041, -0.0028, 0.005332, 207.2, 0.001043, -3e-7
-            _, M = density_function(T, m, salt_name, file_density)
-            sig = a*M + b*M**2 + c_*M*T + d*M/T + e*M**3 + f*(T*M)**2
-        else:
-            a, b, c_, d, e, f = 2.2204e-3, -1.3077e-3, 3.3647e-4, -10.7021, 7.0101e-6, -3.2033e-9
-            w = molality_to_mass_fraction(m, salt_name.upper(), percentage=True)
-            sig = a*w + b*w**2 + c_*w*T + d*w/T + e*w**3 + f*(T*w)**2
-        return sig * 1e2
-
-    T = np.asarray(T, dtype=float)
-    m = np.asarray(m, dtype=float)
-    sig = np.zeros_like(T)
-
-    low = T < T_threshold
-    if np.any(low):
-        a, b, c_, d, e, f = -2.041, -0.0028, 0.005332, 207.2, 0.001043, -3e-7
-        T_l, m_l = T[low], m[low] if m.ndim else m
-        _, M = density_function(T_l, m_l, salt_name, file_density)
-        sig[low] = a*M + b*M**2 + c_*M*T_l + d*M/T_l + e*M**3 + f*(T_l*M)**2
-
-    high = ~low
-    if np.any(high):
-        a, b, c_, d, e, f = 2.2204e-3, -1.3077e-3, 3.3647e-4, -10.7021, 7.0101e-6, -3.2033e-9
-        T_h, m_h = T[high], m[high] if m.ndim else m
-        w = molality_to_mass_fraction(m_h, salt_name.upper(), percentage=True)
-        sig[high] = a*w + b*w**2 + c_*w*T_h + d*w/T_h + e*w**3 + f*(T_h*w)**2
-
-    return sig * 1e2
+    return np.asarray(_core.koh_gilliam_eval(
+        _to_list(T), _to_list(m), u_salt,
+        p["C0"], p["C1"], p["C2"], p["C3"], p["C4"],
+    ))
 
 
 # ─── concentration conversions ────────────────────────────────────────────────
@@ -286,18 +241,20 @@ def mass_fraction_to_molality(
     mass_f: np.ndarray, salt_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Mass fraction (or %) → molality (mol/kg)."""
+    mass_f = np.asarray(mass_f, dtype=float)
     if percentage:
         mass_f = mass_f / 100
-    u = MOLECULAR_WEIGHTS[salt_name.upper()] / 1000  # kg/mol
-    return mass_f / ((1 - mass_f) * u)
+    u_salt = MOLECULAR_WEIGHTS[salt_name.upper()]  # g/mol — Rust converts to kg/mol internally
+    return np.asarray(_core.mass_fraction_to_molality(_to_list(mass_f), u_salt))
 
 
 def molality_to_mass_fraction(
     m: np.ndarray, salt_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Molality (mol/kg) → mass fraction (or %)."""
-    u = MOLECULAR_WEIGHTS[salt_name.upper()] / 1000  # kg/mol
-    frac = 1 / (1 + 1 / (m * u))
+    m = np.asarray(m, dtype=float)
+    u_salt = MOLECULAR_WEIGHTS[salt_name.upper()]  # g/mol
+    frac = np.asarray(_core.molality_to_mass_fraction(_to_list(m), u_salt))
     return frac * 100 if percentage else frac
 
 
@@ -305,18 +262,20 @@ def mol_fraction_to_molality(
     mol_f: np.ndarray, solvent_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Mole fraction → molality (mol/kg solvent)."""
+    mol_f = np.asarray(mol_f, dtype=float)
     if percentage:
         mol_f = mol_f / 100
-    u = MOLECULAR_WEIGHTS[solvent_name.upper()] / 1000  # kg/mol
-    return mol_f / (u * (1 - mol_f))
+    u_sol = MOLECULAR_WEIGHTS[solvent_name.upper()]  # g/mol
+    return np.asarray(_core.mol_fraction_to_molality(_to_list(mol_f), u_sol))
 
 
 def molality_to_mol_fraction(
     m: np.ndarray, solvent_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Molality (mol/kg) → mole fraction of solute."""
-    u = MOLECULAR_WEIGHTS[solvent_name.upper()] / 1000  # kg/mol
-    frac = 1 / (1 + 1 / (m * u))
+    m = np.asarray(m, dtype=float)
+    u_sol = MOLECULAR_WEIGHTS[solvent_name.upper()]  # g/mol
+    frac = np.asarray(_core.molality_to_mol_fraction(_to_list(m), u_sol))
     return frac * 100 if percentage else frac
 
 
@@ -326,23 +285,39 @@ def molarity_to_molality(
     salt_name: str,
     file_density: str,
     density_function=None,
-    tol: float = 1e-6,
-    max_iter: int = 100,
+    tol: float = 1e-10,
+    max_iter: int = 200,
 ) -> np.ndarray:
-    """Molarity (mol/L) → molality (mol/kg) via numerical inversion of the density model."""
-    if density_function is None:
-        density_function = statepoint_Laliberte
+    """Molarity (mol/L) → molality (mol/kg) by inverting the Laliberte density model.
 
-    def residual(m_guess, c_val):
-        _, c_new = density_function(T, np.atleast_1d(m_guess), salt_name, file_density)
-        return c_new - c_val
+    Uses the Brent–Dekker algorithm in Rust (same convergence guarantee as
+    ``scipy.optimize.brentq``).  Typically converges in 40–60 iterations per
+    element.
 
-    c = np.atleast_1d(c)
-    m_result = np.zeros_like(c)
-    for i, c_val in enumerate(c):
-        sol = fsolve(residual, x0=np.array([c_val]), args=(c_val,), xtol=tol, maxfev=max_iter)
-        m_result[i] = sol[0]
-    return m_result
+    If a custom *density_function* is supplied the inversion falls back to
+    ``scipy.optimize.fsolve`` (Python path).
+    """
+    if density_function is not None:
+        # Custom density model: fall back to scipy element-by-element
+        def residual(m_guess, c_val):
+            _, c_new = density_function(T, np.atleast_1d(m_guess), salt_name, file_density)
+            return c_new - c_val
+        c_arr = np.atleast_1d(np.asarray(c, dtype=float))
+        m_result = np.zeros_like(c_arr)
+        for i, c_val in enumerate(c_arr):
+            sol = fsolve(residual, x0=np.array([c_val]), args=(c_val,), xtol=tol, maxfev=max_iter)
+            m_result[i] = sol[0]
+        return m_result
+
+    key = salt_name.upper()
+    u_salt = MOLECULAR_WEIGHTS[key]
+    with open(file_density) as f:
+        p = json.load(f)[key]["density"]
+    return np.asarray(_core.molarity_to_molality(
+        _to_list(c), float(T), u_salt,
+        p["C0"], p["C1"], p["C2"], p["C3"], p["C4"],
+        tol, int(max_iter),
+    ))
 
 
 # ─── biased random-walk utilities ────────────────────────────────────────────
@@ -437,142 +412,6 @@ def retrieve_property(
                 result_unc.append(df[property].iloc[1])
 
     return np.array(molality), np.array(result), np.array(result_unc)
-
-
-# ─── biased random walk ───────────────────────────────────────────────────────
-
-def biassed_random_walk(
-    mixture: "PP_OCTP",
-    exp_data_file: str,
-    debug: bool = False,
-) -> None:
-    """Apply the biased random-walk (BRW) correction to a PP_OCTP result set.
-
-    Reads experimental conductivity from *exp_data_file* (Excel), matches it to
-    the simulated molality, computes τ and D_BRW via the Rust core, and writes
-    the corrected values back into ``mixture.results``.
-    """
-    molality_oh = mixture.results.get("Molality OH/[mol/kg]")[0]
-    try:
-        molality_scn = mixture.results.get("Molality SCN/[mol/kg]")[0]
-    except (KeyError, TypeError):
-        molality_scn = 0.0
-
-    if molality_scn <= 0.0:
-        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Single_Component")
-        exp_m_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
-        exp_cond = df_exp.iloc[6:15, 32]
-        exp_cond_unc = df_exp.iloc[6:15, 33]
-
-        mol_oh_val = float(molality_oh)
-        exp_m_oh = pd.to_numeric(exp_m_oh, errors="coerce")
-        mask = (
-            exp_m_oh.round(1) == round(mol_oh_val, 1)
-            if mol_oh_val < 1.25
-            else exp_m_oh.round(0) == float(round(mol_oh_val))
-        )
-
-        if not mask.any():
-            if debug:
-                print(f"No experimental match for m(OH)={mol_oh_val:.3g}")
-            return
-
-        idx = exp_m_oh[mask].index[0]
-        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
-
-        if debug:
-            print(
-                f"Matched m(OH)_sim={mol_oh_val:.3g}, m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
-                f"σ_exp={sig_exp:.4g} S/m"
-            )
-    else:
-        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Mixed_Component")
-        exp_m_oh = pd.to_numeric(df_exp.iloc[5:42, 39], errors="coerce")
-        exp_m_scn = pd.to_numeric(df_exp.iloc[5:42, 41], errors="coerce")
-        exp_cond = pd.to_numeric(df_exp.iloc[5:42, 43], errors="coerce")
-        exp_cond_unc = pd.to_numeric(df_exp.iloc[5:42, 44], errors="coerce")
-
-        mol_oh_val = float(molality_oh)
-        mol_scn_val = float(molality_scn)
-
-        mask_oh = (
-            exp_m_oh.round(1) == round(mol_oh_val, 1)
-            if mol_oh_val < 1.25
-            else exp_m_oh.round(0) == float(round(mol_oh_val))
-        )
-        mask_scn = (
-            exp_m_scn.round(1) == round(mol_scn_val, 1)
-            if mol_scn_val < 1.25
-            else exp_m_scn.round(0) == float(round(mol_scn_val))
-        )
-        mask = mask_oh & mask_scn
-
-        if not mask.any():
-            if debug:
-                print(
-                    f"No experimental match for m(OH)={mol_oh_val:.3g}, m(SCN)={mol_scn_val:.3g}"
-                )
-            return
-
-        idx = exp_m_oh[mask].index[0]
-        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
-
-        if debug:
-            print(
-                f"Matched m(OH)_sim={mol_oh_val:.3g}, m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
-                f"m(SCN)_sim={mol_scn_val:.3g}, m(SCN)_exp={float(exp_m_scn.loc[idx]):.3g}, "
-                f"σ_exp={sig_exp} S/m"
-            )
-
-    chemical_species = mixture.groups
-    if "OH" in chemical_species:
-        hopping_species = "OH"
-    elif "H3O" in chemical_species:
-        hopping_species = "H3O"
-    else:
-        raise ValueError("No hopping species (OH or H3O) found in groups")
-
-    hopping_idx = chemical_species.index(hopping_species)
-    N_hop = mixture.N_per_group[hopping_idx]
-    hopping_charge = ION_CHARGES.get(hopping_species.upper(), 0)
-
-    q = Q_BACK[hopping_species]
-    n = REACTION_SITES[hopping_species]
-
-    V = unc.ufloat(mixture.results["Volume/[m^3]"][0], mixture.results["Volume/[m^3]"][1])
-    T = unc.ufloat(mixture.results["Temperature/[K]"][0], mixture.results["Temperature/[K]"][1])
-    sig_cmd = unc.ufloat(
-        mixture.results["E conduct Ons/[S/m]"][0],
-        mixture.results["E conduct Ons/[S/m]"][1],
-    )
-
-    cor = "YH_cor "
-    diff = unc.ufloat(
-        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][0],
-        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][1],
-    )
-    ons = unc.ufloat(
-        mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][0],
-        mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][1],
-    )
-
-    import scipy.constants as _const
-
-    ons_BRW = _const.k * T * V * (sig_exp - sig_cmd) / (mixture.N_tot * _const.e**2 * hopping_charge**2)
-    diff_BRW = _const.k * T * V * (sig_exp - sig_cmd) / (N_hop * _const.e**2 * hopping_charge**2)
-
-    bias = (n - n * q) / (n + n * q - 2)
-    random_walk = DELTA_HOP**2 / 6
-    ion_lifetime_BRW = (
-        bias * random_walk * (N_hop * _const.e**2 * hopping_charge**2)
-        / (_const.k * T * V * (sig_exp - sig_cmd))
-    )
-
-    mixture.results[f"lifetime {hopping_species}/[s]"] = [ion_lifetime_BRW.n, ion_lifetime_BRW.s, len(mixture.f_runs)]
-    mixture.results[f"Ons BRW {hopping_species}/[m^2/s]"] = [ons_BRW.n, ons_BRW.s, len(mixture.f_runs)]
-    mixture.results[f"Ons CBRW {hopping_species}/[m^2/s]"] = [(ons + ons_BRW).n, (ons + ons_BRW).s, len(mixture.f_runs)]
-    mixture.results[f"Diff BRW {hopping_species}/[m^2/s]"] = [diff_BRW.n, diff_BRW.s, len(mixture.f_runs)]
-    mixture.results[f"Diff CBRW {cor}{hopping_species}/[m^2/s]"] = [(diff + diff_BRW).n, (diff + diff_BRW).s, len(mixture.f_runs)]
 
 
 # ─── internal ─────────────────────────────────────────────────────────────────

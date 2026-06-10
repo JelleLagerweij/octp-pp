@@ -502,6 +502,8 @@ class PP_OCTP:
                     secondary_y=True,
                 )
                 fig.update_xaxes(range=[2, 8])
+                fig.update_yaxes(range=[0, None], secondary_y=False)
+                fig.update_yaxes(range=[0, None], secondary_y=True)
                 self._show(fig_name)
 
     def bond_angles(
@@ -919,3 +921,139 @@ def cond_Ons(
     octp_obj.results["E conduct Ons/[S/m]"] = [
         sigma.n, sigma.s, len(octp_obj.f_runs)
     ]
+
+
+def biassed_random_walk(
+    mixture: PP_OCTP,
+    exp_data_file: str,
+    debug: bool = False,
+) -> None:
+    """Apply the biased random-walk (BRW) correction to a PP_OCTP result set.
+
+    Reads experimental conductivity from *exp_data_file* (Excel), matches the
+    closest molality entry, computes τ and the BRW diffusion/Onsager
+    corrections, and writes the results back into ``mixture.results``.
+
+    Physical constants (ION_CHARGES, Q_BACK, REACTION_SITES, DELTA_HOP) are
+    read live from ``octp_pp.helpers`` each call, so any
+    ``hf.load_constants(updates=…)`` override is respected automatically.
+    """
+    from . import helpers as _hf  # lazy: avoids circular import at module level
+
+    molality_oh = mixture.results.get("Molality OH/[mol/kg]")[0]
+    try:
+        molality_scn = mixture.results.get("Molality SCN/[mol/kg]")[0]
+    except (KeyError, TypeError):
+        molality_scn = 0.0
+
+    if molality_scn <= 0.0:
+        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Single_Component")
+        exp_m_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
+        exp_cond = df_exp.iloc[6:15, 32]
+        exp_cond_unc = df_exp.iloc[6:15, 33]
+
+        mol_oh_val = float(molality_oh)
+        mask = (
+            exp_m_oh.round(1) == round(mol_oh_val, 1)
+            if mol_oh_val < 1.25
+            else exp_m_oh.round(0) == float(round(mol_oh_val))
+        )
+        if not mask.any():
+            if debug:
+                print(f"No experimental match for m(OH)={mol_oh_val:.3g}")
+            return
+
+        idx = exp_m_oh[mask].index[0]
+        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
+        if debug:
+            print(
+                f"Matched m(OH)_sim={mol_oh_val:.3g}, "
+                f"m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
+                f"σ_exp={sig_exp:.4g} S/m"
+            )
+    else:
+        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Mixed_Component")
+        exp_m_oh = pd.to_numeric(df_exp.iloc[5:42, 39], errors="coerce")
+        exp_m_scn = pd.to_numeric(df_exp.iloc[5:42, 41], errors="coerce")
+        exp_cond = pd.to_numeric(df_exp.iloc[5:42, 43], errors="coerce")
+        exp_cond_unc = pd.to_numeric(df_exp.iloc[5:42, 44], errors="coerce")
+
+        mol_oh_val = float(molality_oh)
+        mol_scn_val = float(molality_scn)
+        mask_oh = (
+            exp_m_oh.round(1) == round(mol_oh_val, 1)
+            if mol_oh_val < 1.25
+            else exp_m_oh.round(0) == float(round(mol_oh_val))
+        )
+        mask_scn = (
+            exp_m_scn.round(1) == round(mol_scn_val, 1)
+            if mol_scn_val < 1.25
+            else exp_m_scn.round(0) == float(round(mol_scn_val))
+        )
+        mask = mask_oh & mask_scn
+        if not mask.any():
+            if debug:
+                print(
+                    f"No experimental match for m(OH)={mol_oh_val:.3g}, "
+                    f"m(SCN)={mol_scn_val:.3g}"
+                )
+            return
+
+        idx = exp_m_oh[mask].index[0]
+        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
+        if debug:
+            print(
+                f"Matched m(OH)_sim={mol_oh_val:.3g}, "
+                f"m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
+                f"m(SCN)_sim={mol_scn_val:.3g}, "
+                f"m(SCN)_exp={float(exp_m_scn.loc[idx]):.3g}, "
+                f"σ_exp={sig_exp} S/m"
+            )
+
+    chemical_species = mixture.groups
+    if "OH" in chemical_species:
+        hopping_species = "OH"
+    elif "H3O" in chemical_species:
+        hopping_species = "H3O"
+    else:
+        raise ValueError("No hopping species (OH or H3O) found in groups")
+
+    hopping_idx = chemical_species.index(hopping_species)
+    N_hop = mixture.N_per_group[hopping_idx]
+    hopping_charge = _hf.ION_CHARGES.get(hopping_species.upper(), 0)
+    q = _hf.Q_BACK[hopping_species]
+    n = _hf.REACTION_SITES[hopping_species]
+    delta_hop = _hf.DELTA_HOP
+
+    V = unc.ufloat(mixture.results["Volume/[m^3]"][0], mixture.results["Volume/[m^3]"][1])
+    T = unc.ufloat(mixture.results["Temperature/[K]"][0], mixture.results["Temperature/[K]"][1])
+    sig_cmd = unc.ufloat(
+        mixture.results["E conduct Ons/[S/m]"][0],
+        mixture.results["E conduct Ons/[S/m]"][1],
+    )
+    cor = "YH_cor "
+    diff = unc.ufloat(
+        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][0],
+        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][1],
+    )
+    ons = unc.ufloat(
+        mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][0],
+        mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][1],
+    )
+
+    delta_sig = sig_exp - sig_cmd
+    ons_BRW  = co.k * T * V * delta_sig / (mixture.N_tot * co.e**2 * hopping_charge**2)
+    diff_BRW = co.k * T * V * delta_sig / (N_hop    * co.e**2 * hopping_charge**2)
+    bias = (n - n * q) / (n + n * q - 2)
+    ion_lifetime_BRW = (
+        bias * (delta_hop**2 / 6)
+        * (N_hop * co.e**2 * hopping_charge**2)
+        / (co.k * T * V * delta_sig)
+    )
+
+    nr = len(mixture.f_runs)
+    mixture.results[f"lifetime {hopping_species}/[s]"]             = [ion_lifetime_BRW.n, ion_lifetime_BRW.s, nr]
+    mixture.results[f"Ons BRW {hopping_species}/[m^2/s]"]          = [ons_BRW.n,          ons_BRW.s,          nr]
+    mixture.results[f"Ons CBRW {hopping_species}/[m^2/s]"]         = [(ons + ons_BRW).n,  (ons + ons_BRW).s,  nr]
+    mixture.results[f"Diff BRW {hopping_species}/[m^2/s]"]         = [diff_BRW.n,         diff_BRW.s,         nr]
+    mixture.results[f"Diff CBRW {cor}{hopping_species}/[m^2/s]"]   = [(diff + diff_BRW).n, (diff + diff_BRW).s, nr]
