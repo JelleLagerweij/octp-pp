@@ -11,6 +11,7 @@ import scipy.integrate as inter
 import uncertainties as unc
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
+import warnings
 
 from . import _octp_pp as _core
 from .helpers import export_constants, load_constants
@@ -25,6 +26,16 @@ _TAB10 = [
 
 def _color(i: int) -> str:
     return _TAB10[i % len(_TAB10)]
+
+
+# Suppress specific uncertainties warnings about zero std.
+# These are expected when only one run is successful.
+warnings.filterwarnings(
+    "ignore",
+    message=r"Using UFloat objects with std_dev==0 may give unexpected results\.",
+    category=UserWarning,
+    module=r"uncertainties\.core",
+)
 
 
 # ─── main class ──────────────────────────────────────────────────────────────
