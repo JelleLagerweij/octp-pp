@@ -985,10 +985,10 @@ def biassed_random_walk(
             )
     else:
         df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Mixed_Component")
-        exp_m_oh = pd.to_numeric(df_exp.iloc[5:42, 39], errors="coerce")
-        exp_m_scn = pd.to_numeric(df_exp.iloc[5:42, 41], errors="coerce")
-        exp_cond = pd.to_numeric(df_exp.iloc[5:42, 43], errors="coerce")
-        exp_cond_unc = pd.to_numeric(df_exp.iloc[5:42, 44], errors="coerce")
+        exp_m_oh = pd.to_numeric(df_exp.iloc[5:49, 39], errors="coerce")
+        exp_m_scn = pd.to_numeric(df_exp.iloc[5:49, 41], errors="coerce")
+        exp_cond = pd.to_numeric(df_exp.iloc[5:49, 43], errors="coerce")
+        exp_cond_unc = pd.to_numeric(df_exp.iloc[5:49, 44], errors="coerce")
 
         mol_oh_val = float(molality_oh)
         mol_scn_val = float(molality_scn)
