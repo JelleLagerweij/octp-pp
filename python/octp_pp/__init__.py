@@ -620,6 +620,12 @@ class PP_OCTP:
         self.results["Viscosity shear/[Pa*s]"] = self.repacking_results(visc)
         self.results["Viscosity bulk/[Pa*s]"] = self.repacking_results(visc_bulk)
 
+    def viscosity_method1(self, plotting: bool = False) -> None:
+        raise NotImplementedError()
+
+    def viscosity_method2(self, plotting: bool = False) -> None:
+        raise NotImplementedError()
+
     def thermal_conductivity(self, plotting: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K))."""
         if not self.mandatory_ran:
