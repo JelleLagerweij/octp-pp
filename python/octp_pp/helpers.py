@@ -145,6 +145,9 @@ def export_constants(dest: str | Path | None = None) -> Path:
 
 
 # ─── Laliberte (2007) density / viscosity ────────────────────────────────────
+a = statepoint_Laliberte(lkjfasdlj)
+a[0] = rhos
+a[1] = Ms
 
 def statepoint_Laliberte(
     T: np.ndarray,
@@ -160,6 +163,11 @@ def statepoint_Laliberte(
     m : np.ndarray   Molality in mol/kg water.
     salt_name : str  Salt key (e.g. ``"KOH"``).  Case-insensitive.
     file : str       Path to a Laliberte fits JSON file (see ``fits_laliberte.json``).
+    
+    Returns
+    ----------
+    rho : np.ndarray   Density in kg/m³.
+    M : np.ndarray     Molarity in mol/L.
     """
     key = salt_name.upper()
     u_salt = MOLECULAR_WEIGHTS[key]
