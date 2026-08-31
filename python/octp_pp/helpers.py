@@ -145,9 +145,6 @@ def export_constants(dest: str | Path | None = None) -> Path:
 
 
 # ─── Laliberte (2007) density / viscosity ────────────────────────────────────
-a = statepoint_Laliberte(lkjfasdlj)
-a[0] = rhos
-a[1] = Ms
 
 def statepoint_Laliberte(
     T: np.ndarray,
