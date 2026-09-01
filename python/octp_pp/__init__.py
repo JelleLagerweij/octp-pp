@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Union
 
 import numpy as np
@@ -66,16 +67,16 @@ class PP_OCTP:
 
     def __init__(
         self,
-        folder: str,
+        folder: str | Path,
         f_runs: list[str],
         groups: list[str],
         dt: float = 1.0,
         plotting: bool = False,
         figures: dict | None = None,
     ) -> None:
-        self.f_folder = folder
+        self.f_folder = Path(folder)
         self.f_runs = list(f_runs)
-        self.f_file = [f"{folder}/{run}" for run in self.f_runs]
+        self.f_file = [self.f_folder / run for run in self.f_runs]
 
         self.filenames()
         self.changefit()
@@ -97,49 +98,28 @@ class PP_OCTP:
 
     def filenames(
         self,
-        volume: str | None = None,
-        density: str | None = None,
-        thermo_prop: str | None = None,
-        Diff_self: str | None = None,
-        Diff_Onsag: str | None = None,
-        viscosity: str | None = None,
-        T_conduc: str | None = None,
-        rdf: str | None = None,
-        bond_angle: str | None = None,
-        log: str | None = None,
+        volume: str | Path | None = "volume.dat",
+        density: str | Path | None = "density.dat",
+        thermo_prop: str | Path | None = "nvt_prod.dat",
+        Diff_self: str | Path | None = "selfdiffusivity.dat",
+        Diff_Onsag: str | Path | None = "onsagercoefficient.dat",
+        viscosity: str | Path | None = "viscosity.dat",
+        T_conduc: str | Path | None = "thermconductivity.dat",
+        rdf: str | Path | None = "rdf.dat",
+        bond_angle: str | Path | None = "bond_angle.dat",
+        log: str | Path | None = "log.lammps",
     ) -> None:
         """Set (or reset to default) the output-file names used by each method."""
-        self.f_V = "/volume.dat"
-        self.f_density = "/density.dat"
-        self.f_thermo_prop = "/nvt_prod.dat"
-        self.f_Ds = "/selfdiffusivity.dat"
-        self.f_DO = "/onsagercoefficient.dat"
-        self.f_visc = "/viscosity.dat"
-        self.f_conT = "/thermconductivity.dat"
-        self.f_rdf = "/rdf.dat"
-        self.f_bond_angle = "/bond_angle.dat"
-        self.f_log = "/log.lammps"
-
-        if volume is not None:
-            self.f_V = "/" + volume
-        if density is not None:
-            self.f_density = "/" + density
-        if thermo_prop is not None:
-            self.f_thermo_prop = "/" + thermo_prop
-        if Diff_self is not None:
-            self.f_Ds = "/" + Diff_self
-        if Diff_Onsag is not None:
-            self.f_DO = "/" + Diff_Onsag
-        if viscosity is not None:
-            self.f_visc = "/" + viscosity
-        if T_conduc is not None:
-            self.f_conT = "/" + T_conduc
-        if rdf is not None:
-            self.f_rdf = "/" + rdf
-        if log is not None:
-            self.f_log = "/" + log
-        if bond_angle is not None:
-            self.f_bond_angle = "/" + bond_angle
+        self.f_V = Path(volume if volume is not None else "volume.dat")
+        self.f_density = Path(density if density is not None else "density.dat")
+        self.f_thermo_prop = Path(thermo_prop if thermo_prop is not None else "nvt_prod.dat")
+        self.f_Ds = Path(Diff_self if Diff_self is not None else "selfdiffusivity.dat")
+        self.f_DO = Path(Diff_Onsag if Diff_Onsag is not None else "onsagercoefficient.dat")
+        self.f_visc = Path(viscosity if viscosity is not None else "viscosity.dat")
+        self.f_conT = Path(T_conduc if T_conduc is not None else "thermconductivity.dat")
+        self.f_rdf = Path(rdf if rdf is not None else "rdf.dat")
+        self.f_bond_angle = Path(bond_angle if bond_angle is not None else "bond_angle.dat")
+        self.f_log = Path(log if log is not None else "log.lammps")
 
     def changefit(
         self,
@@ -171,13 +151,13 @@ class PP_OCTP:
         """Drop runs whose production phase is shorter than *T_min* ns."""
         good = []
         for i, run in enumerate(self.f_runs):
-            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
             t = np.array(data["TimeStep"]) * self.dt
             if t[-1] > T_min * 1e6:
                 good.append(run)
         print(len(good), "statistically successful runs for", self.f_folder)
         self.f_runs = good
-        self.f_file = [f"{self.f_folder}/{run}" for run in self.f_runs]
+        self.f_file = [self.f_folder / run for run in self.f_runs]
 
     # ── mandatory properties ──────────────────────────────────────────────────
 
@@ -189,7 +169,7 @@ class PP_OCTP:
         """
         # Volume and box size
         V = np.array([
-            _core.parse_volume_density(self.f_file[i] + self.f_V) * 1e-30
+            _core.parse_volume_density(str(self.f_file[i] / self.f_V)) * 1e-30
             for i in range(len(self.f_file))
         ])
         L = V ** (1 / 3)
@@ -201,7 +181,7 @@ class PP_OCTP:
         # Temperature
         T = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
             T_i = np.array(data["c_T"])
             T[i] = float(np.mean(T_i))
 
@@ -229,7 +209,7 @@ class PP_OCTP:
         # Particle counts from first run's log file
         N_per_group = np.zeros(len(self.groups))
         for i, group in enumerate(self.groups):
-            N_per_group[i] = _core.read_group_count(self.f_file[0] + self.f_log, group)
+            N_per_group[i] = _core.read_group_count(str(self.f_file[0] / self.f_log), group)
         self.N_per_group = N_per_group
         self.N_tot = float(np.sum(N_per_group))
 
@@ -240,8 +220,8 @@ class PP_OCTP:
 
     # ── convenience wrapper kept for backward compatibility ───────────────────
 
-    def read_thermoprop(self, filename: str, property: str) -> np.ndarray:
-        data = _core.parse_thermoprop(filename)
+    def read_thermoprop(self, filename: str | Path, property: str) -> np.ndarray:
+        data = _core.parse_thermoprop(str(filename))
         if property not in data:
             raise KeyError(f"Property '{property}' not in '{filename}'")
         return np.array(data[property])
@@ -259,7 +239,7 @@ class PP_OCTP:
 
         p_l = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
             p_i = np.array(data["c_P"]) * co.atm
             p_l.append(float(np.mean(p_i)))
 
@@ -302,7 +282,7 @@ class PP_OCTP:
         fact = unit_conversion
         E_l = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
             E_i = np.array(data["v_TotEn"])
             E_l.append(float(np.mean(E_i)))
 
@@ -345,7 +325,7 @@ class PP_OCTP:
         fact = unit_conversion
         E_l = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(self.f_file[i] + self.f_thermo_prop)
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
             E_i = np.array(data["v_PotEn"])
             E_l.append(float(np.mean(E_i) * fact))
 
@@ -381,7 +361,7 @@ class PP_OCTP:
             self.mandatory_properties()
 
         rho = [
-            _core.parse_volume_density(self.f_file[i] + self.f_density) * 1000.0
+            _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
             for i in range(len(self.f_file))
         ]
         self.results["Density/[kg/m^3]"] = [
@@ -450,7 +430,7 @@ class PP_OCTP:
                 )
 
             for k in range(len(self.f_file)):
-                data = _core.parse_octp_file(self.f_file[k] + self.f_rdf)
+                data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
                 r = np.array(data["Radius"])
 
                 key = f"rdf__{group}_{solvent}"
@@ -530,7 +510,7 @@ class PP_OCTP:
             self.mandatory_properties()
 
         for i in range(len(self.f_file)):
-            data = _core.parse_bond_angle(self.f_file[i] + self.f_bond_angle)
+            data = _core.parse_bond_angle(str(self.f_file[i] / self.f_bond_angle))
             angle = np.array(data["Coord"])
             prob = np.array(data["Count/Total"])
 
@@ -572,7 +552,7 @@ class PP_OCTP:
         visc = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
-            data = _core.parse_octp_file(self.f_file[i] + self.f_visc)
+            data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
             t = np.array(data["Time"])
             fact = 1e-3 * 1.01325e-7 / self.T[i]
 
@@ -619,7 +599,7 @@ class PP_OCTP:
         T_con = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
-            data = _core.parse_octp_file(self.f_file[i] + self.f_conT)
+            data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
             t = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
             fact = 6.9477e4 / (self.T[i] ** 2)
@@ -678,7 +658,7 @@ class PP_OCTP:
             D_s = np.zeros(len(self.f_file))
 
             for i in range(len(self.f_file)):
-                data = _core.parse_octp_file(self.f_file[i] + self.f_Ds)
+                data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
                 t = np.array(data["Time"])
                 selfdif = np.array(data[f"MSD__{group}"])
 
@@ -739,7 +719,7 @@ class PP_OCTP:
                 D_O = np.zeros(len(self.f_file))
 
                 for k in range(len(self.f_file)):
-                    data = _core.parse_octp_file(self.f_file[k] + self.f_DO)
+                    data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
                     t = np.array(data["Time"])
 
                     key = f"MSD__{g1}_{g2}"
@@ -790,17 +770,19 @@ class PP_OCTP:
 
     def store(
         self,
-        location: str | None = None,
+        location: str | Path | None = None,
         name: str = "postprocessed",
         for_excel: bool = False,
     ) -> None:
         """Save the results DataFrame to CSV (default) or Excel."""
         if location is None:
-            location = self.f_folder + "/"
-        if for_excel:
-            self.results.to_excel(str(location) + name + ".xlsx")
+            location = self.f_folder
         else:
-            self.results.to_csv(str(location) + name + ".csv", index=False)
+            location = Path(location)
+        if for_excel:
+            self.results.to_excel(str(location / f"{name}.xlsx"))
+        else:
+            self.results.to_csv(str(location / f"{name}.csv"), index=False)
 
     # ── core numerical methods ────────────────────────────────────────────────
 
@@ -842,13 +824,13 @@ def local_maximum_finder(data: np.ndarray, search_start: int, n_maxi: int) -> in
     return _core.local_maximum_finder(data.tolist(), search_start, n_maxi)
 
 
-def read(datafile: str, export: str) -> pd.DataFrame:
+def read(datafile: str | Path, export: str) -> pd.DataFrame:
     """Read an OCTP MSD output file and return a DataFrame.
 
     The *export* argument is accepted for API compatibility but is unused
     (the Rust parser avoids temporary files entirely).
     """
-    return pd.DataFrame(_core.parse_octp_file(datafile))
+    return pd.DataFrame(_core.parse_octp_file(str(datafile)))
 
 
 def cond_NE(
@@ -928,7 +910,7 @@ def cond_Ons(
 
 def biassed_random_walk(
     mixture: PP_OCTP,
-    exp_data_file: str,
+    exp_data_file: str | Path,
     debug: bool = False,
 ) -> None:
     """Apply the biased random-walk (BRW) correction to a PP_OCTP result set.
@@ -950,7 +932,7 @@ def biassed_random_walk(
         molality_scn = 0.0
 
     if molality_scn <= 0.0:
-        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Single_Component")
+        df_exp = pd.read_excel(str(exp_data_file), sheet_name="Conductivity_Single_Component")
         exp_m_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
         exp_cond = df_exp.iloc[6:15, 32]
         exp_cond_unc = df_exp.iloc[6:15, 33]
@@ -975,7 +957,7 @@ def biassed_random_walk(
                 f"σ_exp={sig_exp:.4g} S/m"
             )
     else:
-        df_exp = pd.read_excel(exp_data_file, sheet_name="Conductivity_Mixed_Component")
+        df_exp = pd.read_excel(str(exp_data_file), sheet_name="Conductivity_Mixed_Component")
         exp_m_oh = pd.to_numeric(df_exp.iloc[5:49, 39], errors="coerce")
         exp_m_scn = pd.to_numeric(df_exp.iloc[5:49, 41], errors="coerce")
         exp_cond = pd.to_numeric(df_exp.iloc[5:49, 43], errors="coerce")

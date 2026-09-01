@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import fsolve
 
-from octp_pp import _octp_pp as _core
+from octp_pp import _octp_pp as _core   # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
     from octp_pp import PP_OCTP
@@ -150,7 +150,7 @@ def statepoint_Laliberte(
     T: np.ndarray,
     m: np.ndarray,
     salt_name: str,
-    file: str,
+    file: str | Path,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Density (kg/m³) and molarity (mol/L) via the Laliberte (2007) model.
 
@@ -169,7 +169,7 @@ def statepoint_Laliberte(
     key = salt_name.upper()
     u_salt = MOLECULAR_WEIGHTS[key]
 
-    with open(file) as f:
+    with open(str(file)) as f:
         params = json.load(f)[key]["density"]
 
     rho_list, M_list = _core.laliberte_density(
@@ -185,7 +185,7 @@ def viscosity_Laliberte(
     T: np.ndarray,
     m: np.ndarray,
     salt_name: str,
-    file: str,
+    file: str | Path,
 ) -> np.ndarray:
     """Dynamic viscosity (Pa·s) via the Laliberte (2007) model.
 
@@ -199,7 +199,7 @@ def viscosity_Laliberte(
     key = salt_name.upper()
     u_salt = MOLECULAR_WEIGHTS[key]
 
-    with open(file) as f:
+    with open(str(file)) as f:
         params = json.load(f)[key]["viscosity"]
 
     visc_list = _core.laliberte_viscosity(
@@ -218,8 +218,8 @@ def dewane_conductivity(
     T: float,
     m: np.ndarray,
     salt_name: str,
-    file_dewane: str,
-    file_density: str,
+    file_dewane: str | Path,
+    file_density: str | Path,
     density_function=None,
 ) -> np.ndarray:
     """Dewane segmented polynomial conductivity model (S/m).
@@ -231,7 +231,7 @@ def dewane_conductivity(
     if density_function is None:
         density_function = statepoint_Laliberte
 
-    with open(file_dewane) as f:
+    with open(str(file_dewane)) as f:
         data = json.load(f)
 
     temp = round(T - 273.15)
@@ -242,7 +242,7 @@ def dewane_conductivity(
     coeffs = [float(seg[k]) for seg in seg_data["fits"] for k in _KEY_ORDER]
 
     m_arr = np.atleast_1d(np.asarray(m, dtype=float))
-    _, c = density_function(T, m_arr, salt_name, file_density)
+    _, c = density_function(np.array([T]), m_arr, salt_name, str(file_density))  # type: ignore[arg-type]
     return np.asarray(_core.dewane_eval(c.tolist(), limits, coeffs))
 
 
@@ -250,7 +250,7 @@ def KOH_conductivity_Gilliam_combined(
     T: np.ndarray,
     m: np.ndarray,
     salt_name: str,
-    file_density: str,
+    file_density: str | Path,
     density_function=None,
 ) -> np.ndarray:
     """Gilliam combined conductivity model for KOH (S/m).
@@ -263,7 +263,7 @@ def KOH_conductivity_Gilliam_combined(
     key = salt_name.upper()
     u_salt = MOLECULAR_WEIGHTS[key]
 
-    with open(file_density) as f:
+    with open(str(file_density)) as f:
         p = json.load(f)[key]["density"]
 
     return np.asarray(_core.koh_gilliam_eval(
@@ -320,7 +320,7 @@ def molarity_to_molality(
     c: np.ndarray,
     T: float,
     salt_name: str,
-    file_density: str,
+    file_density: str | Path,
     density_function=None,
     tol: float = 1e-10,
     max_iter: int = 200,
@@ -337,7 +337,7 @@ def molarity_to_molality(
     if density_function is not None:
         # Custom density model: fall back to scipy element-by-element
         def residual(m_guess, c_val):
-            _, c_new = density_function(T, np.atleast_1d(m_guess), salt_name, file_density)
+            _, c_new = density_function(np.array([T]), np.atleast_1d(m_guess), salt_name, str(file_density))  # type: ignore[arg-type]
             return c_new - c_val
         c_arr = np.atleast_1d(np.asarray(c, dtype=float))
         m_result = np.zeros_like(c_arr)
@@ -348,7 +348,7 @@ def molarity_to_molality(
 
     key = salt_name.upper()
     u_salt = MOLECULAR_WEIGHTS[key]
-    with open(file_density) as f:
+    with open(str(file_density)) as f:
         p = json.load(f)[key]["density"]
     return np.asarray(_core.molarity_to_molality(
         _to_list(c), float(T), u_salt,
@@ -380,21 +380,22 @@ def diffusion_adjustment(tau: float, delta_hop: float | None = None) -> float:
 
 # ─── data readers ─────────────────────────────────────────────────────────────
 
-def read_data(path: str, name: str, for_windows: bool = False) -> pd.DataFrame:
+def read_data(path: str | Path, name: str, for_windows: bool = False) -> pd.DataFrame:
     """Read a CSV file; use semicolon delimiter and comma decimal on Windows."""
+    path = Path(path)
     if for_windows:
-        return pd.read_csv(os.path.join(path, name), delimiter=";", decimal=",")
-    return pd.read_csv(os.path.join(path, name))
+        return pd.read_csv(str(path / name), delimiter=";", decimal=",")
+    return pd.read_csv(str(path / name))
 
 
-def read_density(path: str, salt_name: str) -> tuple[np.ndarray, np.ndarray]:
+def read_density(path: str | Path, salt_name: str) -> tuple[np.ndarray, np.ndarray]:
     """Read density data from an Excel sheet named *salt_name*."""
-    data = pd.read_excel(path, salt_name.upper()).to_numpy()
+    data = pd.read_excel(str(path), salt_name.upper()).to_numpy()
     return data[:, 0], data[:, 1:]
 
 
 def read_conductivity(
-    path: str,
+    path: str | Path,
     salt_name: str,
     temperatures: np.ndarray,
     concentrations: list[float],
@@ -413,7 +414,7 @@ def read_conductivity(
     conductivity = np.zeros((len(concentrations), temperatures.shape[0]))
     conc_real = np.zeros(len(concentrations))
 
-    with h5.File(path, "r") as f:
+    with h5.File(str(path), "r") as f:
         for i, temp in enumerate(temperatures):
             for j, conc in enumerate(concentrations):
                 dset_path = f"{salt_name.upper()}/{int(temp)}C/{conc:.1f}/measurements"
@@ -430,18 +431,19 @@ def read_conductivity(
 
 def retrieve_property(
     temp: float,
-    base_folder: str,
+    base_folder: str | Path,
     property: str,
     group: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Collect a scalar property across molality sub-directories."""
+    base_folder = Path(base_folder)
     molality_dirs = [d for d in os.listdir(base_folder) if d.startswith("molality_")]
     molality, result, result_unc = [], [], []
 
     for d in molality_dirs:
-        fp = os.path.join(base_folder, d, f"T_{int(temp)}", "postprocessed.csv")
-        if os.path.exists(fp):
-            df = pd.read_csv(fp)
+        fp = base_folder / d / f"T_{int(temp)}" / "postprocessed.csv"
+        if fp.exists():
+            df = pd.read_csv(str(fp))
             mol_key = f"Molality {group}/[mol/kg]"
             if property in df.columns:
                 molality.append(df[mol_key].iloc[0])
@@ -453,8 +455,8 @@ def retrieve_property(
 
 # ─── internal ─────────────────────────────────────────────────────────────────
 
-def _to_list(x) -> list:
+def _to_list(x: float | int | np.ndarray) -> list[float]:
     """Convert scalar or numpy array to a plain Python list for Rust FFI."""
-    if np.isscalar(x):
-        return [float(x)]
+    if isinstance(x, (int, float, np.floating, np.integer)):
+        return [float(x)]  # type: ignore[misc]
     return np.asarray(x, dtype=float).tolist()
