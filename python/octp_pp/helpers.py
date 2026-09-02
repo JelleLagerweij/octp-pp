@@ -147,8 +147,8 @@ def export_constants(dest: str | Path | None = None) -> Path:
 # ─── Laliberte (2007) density / viscosity ────────────────────────────────────
 
 def statepoint_Laliberte(
-    T: np.ndarray,
-    m: np.ndarray,
+    temperature: np.ndarray,
+    molality: np.ndarray,
     salt_name: str,
     file: str | Path,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -156,34 +156,39 @@ def statepoint_Laliberte(
 
     Parameters
     ----------
-    T : np.ndarray   Temperature in Kelvin.
-    m : np.ndarray   Molality in mol/kg water.
+    temperature : np.ndarray   Temperature in Kelvin.
+    molality : np.ndarray   Molality in mol/kg water.
     salt_name : str  Salt key (e.g. ``"KOH"``).  Case-insensitive.
     file : str       Path to a Laliberte fits JSON file (see ``fits_laliberte.json``).
     
     Returns
     ----------
-    rho : np.ndarray   Density in kg/m³.
-    M : np.ndarray     Molarity in mol/L.
+    density : np.ndarray   Density in kg/m³.
+    molarity : np.ndarray     Molarity in mol/L.
     """
     key = salt_name.upper()
-    u_salt = MOLECULAR_WEIGHTS[key]
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    molecular_weight = MOLECULAR_WEIGHTS[key]
 
     with open(str(file)) as f:
         params = json.load(f)[key]["density"]
 
-    rho_list, M_list = _core.laliberte_density(
-        _to_list(T),
-        _to_list(m),
-        u_salt,
+    density_list, molarity_list = _core.laliberte_density(
+        _to_list(temperature),
+        _to_list(molality),
+        molecular_weight,
         params["C0"], params["C1"], params["C2"], params["C3"], params["C4"],
     )
-    return np.asarray(rho_list), np.asarray(M_list)
+    return np.asarray(density_list), np.asarray(molarity_list)
 
 
 def viscosity_Laliberte(
-    T: np.ndarray,
-    m: np.ndarray,
+    temperature: np.ndarray,
+    molality: np.ndarray,
     salt_name: str,
     file: str | Path,
 ) -> np.ndarray:
@@ -191,32 +196,37 @@ def viscosity_Laliberte(
 
     Parameters
     ----------
-    T : np.ndarray   Temperature in Kelvin.
-    m : np.ndarray   Molality in mol/kg water.
+    temperature : np.ndarray   Temperature in Kelvin.
+    molality : np.ndarray   Molality in mol/kg water.
     salt_name : str  Salt key (e.g. ``"KOH"``).  Case-insensitive.
     file : str       Path to a Laliberte fits JSON file.
     """
     key = salt_name.upper()
-    u_salt = MOLECULAR_WEIGHTS[key]
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    molecular_weight = MOLECULAR_WEIGHTS[key]
 
     with open(str(file)) as f:
         params = json.load(f)[key]["viscosity"]
 
-    visc_list = _core.laliberte_viscosity(
-        _to_list(T),
-        _to_list(m),
-        u_salt,
+    viscosity_list = _core.laliberte_viscosity(
+        _to_list(temperature),
+        _to_list(molality),
+        molecular_weight,
         params["V1"], params["V2"], params["V3"],
         params["V4"], params["V5"], params["V6"],
     )
-    return np.asarray(visc_list)
+    return np.asarray(viscosity_list)
 
 
 # ─── conductivity models ──────────────────────────────────────────────────────
 
 def dewane_conductivity(
-    T: float,
-    m: np.ndarray,
+    temperature: float,
+    molality: np.ndarray,
     salt_name: str,
     file_dewane: str | Path,
     file_density: str | Path,
@@ -228,27 +238,34 @@ def dewane_conductivity(
     ``"concentration_limits"`` — 5 floats defining 4 molarity segments;
     ``"fits"`` — list of 4 dicts with keys L0, S, e, A, B, C, D, E, F, G.
     """
+    key = salt_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    
     if density_function is None:
         density_function = statepoint_Laliberte
 
     with open(str(file_dewane)) as f:
         data = json.load(f)
 
-    temp = round(T - 273.15)
-    seg_data = data[salt_name.upper()][f"{temp}"]
+    temperature_c = round(temperature - 273.15)
+    seg_data = data[salt_name.upper()][f"{temperature_c}"]
     limits = list(seg_data["concentration_limits"])  # 5 floats
 
     _KEY_ORDER = ("L0", "S", "e", "A", "B", "C", "D", "E", "F", "G")
-    coeffs = [float(seg[k]) for seg in seg_data["fits"] for k in _KEY_ORDER]
+    coefficients = [float(seg[k]) for seg in seg_data["fits"] for k in _KEY_ORDER]
 
-    m_arr = np.atleast_1d(np.asarray(m, dtype=float))
-    _, c = density_function(np.array([T]), m_arr, salt_name, str(file_density))  # type: ignore[arg-type]
-    return np.asarray(_core.dewane_eval(c.tolist(), limits, coeffs))
+    molality_array = np.atleast_1d(np.asarray(molality, dtype=float))
+    _, molarity = density_function(np.array([temperature]), molality_array, salt_name, str(file_density))  # type: ignore[arg-type]
+    return np.asarray(_core.dewane_eval(molarity.tolist(), limits, coefficients))
 
 
 def KOH_conductivity_Gilliam_combined(
-    T: np.ndarray,
-    m: np.ndarray,
+    temperature: np.ndarray,
+    molality: np.ndarray,
     salt_name: str,
     file_density: str | Path,
     density_function=None,
@@ -261,69 +278,98 @@ def KOH_conductivity_Gilliam_combined(
     are read from *file_density* directly and passed to the Rust kernel.
     """
     key = salt_name.upper()
-    u_salt = MOLECULAR_WEIGHTS[key]
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    molecular_weight = MOLECULAR_WEIGHTS[key]
 
     with open(str(file_density)) as f:
-        p = json.load(f)[key]["density"]
+        parameters = json.load(f)[key]["density"]
 
     return np.asarray(_core.koh_gilliam_eval(
-        _to_list(T), _to_list(m), u_salt,
-        p["C0"], p["C1"], p["C2"], p["C3"], p["C4"],
+        _to_list(temperature), _to_list(molality), molecular_weight,
+        parameters["C0"], parameters["C1"], parameters["C2"], parameters["C3"], parameters["C4"],
     ))
 
 
 # ─── concentration conversions ────────────────────────────────────────────────
 
 def mass_fraction_to_molality(
-    mass_f: np.ndarray, salt_name: str, percentage: bool = False
+    mass_fraction: np.ndarray, salt_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Mass fraction (or %) → molality (mol/kg)."""
-    mass_f = np.asarray(mass_f, dtype=float)
+    key = salt_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    mass_fraction = np.asarray(mass_fraction, dtype=float)
     if percentage:
-        mass_f = mass_f / 100
-    u_salt = MOLECULAR_WEIGHTS[salt_name.upper()]  # g/mol — Rust converts to kg/mol internally
-    return np.asarray(_core.mass_fraction_to_molality(_to_list(mass_f), u_salt))
+        mass_fraction = mass_fraction / 100
+    molecular_weight = MOLECULAR_WEIGHTS[key]  # g/mol — Rust converts to kg/mol internally
+    return np.asarray(_core.mass_fraction_to_molality(_to_list(mass_fraction), molecular_weight))
 
 
 def molality_to_mass_fraction(
-    m: np.ndarray, salt_name: str, percentage: bool = False
+    molality: np.ndarray, salt_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Molality (mol/kg) → mass fraction (or %)."""
-    m = np.asarray(m, dtype=float)
-    u_salt = MOLECULAR_WEIGHTS[salt_name.upper()]  # g/mol
-    frac = np.asarray(_core.molality_to_mass_fraction(_to_list(m), u_salt))
-    return frac * 100 if percentage else frac
+    key = salt_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    molality = np.asarray(molality, dtype=float)
+    molecular_weight = MOLECULAR_WEIGHTS[key]
+    mass_fraction = np.asarray(_core.molality_to_mass_fraction(_to_list(molality), molecular_weight))
+    return mass_fraction * 100 if percentage else mass_fraction
 
 
-def mol_fraction_to_molality(
-    mol_f: np.ndarray, solvent_name: str, percentage: bool = False
+def mole_fraction_to_molality(
+    mole_fraction: np.ndarray, solvent_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Mole fraction → molality (mol/kg solvent)."""
-    mol_f = np.asarray(mol_f, dtype=float)
+    key = solvent_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Solvent name '{solvent_name}' not found. Available solvents: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    mole_fraction = np.asarray(mole_fraction, dtype=float)
     if percentage:
-        mol_f = mol_f / 100
-    u_sol = MOLECULAR_WEIGHTS[solvent_name.upper()]  # g/mol
-    return np.asarray(_core.mol_fraction_to_molality(_to_list(mol_f), u_sol))
+        mole_fraction = mole_fraction / 100
+    molecular_weight = MOLECULAR_WEIGHTS[key]
+    return np.asarray(_core.mole_fraction_to_molality(_to_list(mole_fraction), molecular_weight))
 
 
-def molality_to_mol_fraction(
-    m: np.ndarray, solvent_name: str, percentage: bool = False
+def molality_to_mole_fraction(
+    molality: np.ndarray, solvent_name: str, percentage: bool = False
 ) -> np.ndarray:
     """Molality (mol/kg) → mole fraction of solute."""
-    m = np.asarray(m, dtype=float)
-    u_sol = MOLECULAR_WEIGHTS[solvent_name.upper()]  # g/mol
-    frac = np.asarray(_core.molality_to_mol_fraction(_to_list(m), u_sol))
-    return frac * 100 if percentage else frac
+    key = solvent_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Solvent name '{solvent_name}' not found. Available solvents: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    molality = np.asarray(molality, dtype=float)
+    molecular_weight = MOLECULAR_WEIGHTS[key]
+    mole_fraction = np.asarray(_core.molality_to_mole_fraction(_to_list(molality), molecular_weight))
+    return mole_fraction * 100 if percentage else mole_fraction
 
 
 def molarity_to_molality(
-    c: np.ndarray,
-    T: float,
+    molarity: np.ndarray,
+    temperature: float,
     salt_name: str,
     file_density: str | Path,
     density_function=None,
-    tol: float = 1e-10,
-    max_iter: int = 200,
+    tolerance: float = 1e-10,
+    maximum_iterations: int = 200,
 ) -> np.ndarray:
     """Molarity (mol/L) → molality (mol/kg) by inverting the Laliberte density model.
 
@@ -334,48 +380,56 @@ def molarity_to_molality(
     If a custom *density_function* is supplied the inversion falls back to
     ``scipy.optimize.fsolve`` (Python path).
     """
+    key = salt_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    
     if density_function is not None:
         # Custom density model: fall back to scipy element-by-element
-        def residual(m_guess, c_val):
-            _, c_new = density_function(np.array([T]), np.atleast_1d(m_guess), salt_name, str(file_density))  # type: ignore[arg-type]
-            return c_new - c_val
-        c_arr = np.atleast_1d(np.asarray(c, dtype=float))
-        m_result = np.zeros_like(c_arr)
-        for i, c_val in enumerate(c_arr):
-            sol = fsolve(residual, x0=np.array([c_val]), args=(c_val,), xtol=tol, maxfev=max_iter)
-            m_result[i] = sol[0]
-        return m_result
+        def residual(molality_guess, target_molarity):
+            _, molarity_from_density = density_function(np.array([temperature]), np.atleast_1d(molality_guess), salt_name, str(file_density))  # type: ignore[arg-type]
+            return molarity_from_density - target_molarity
+        molarity_array = np.atleast_1d(np.asarray(molarity, dtype=float))
+        molality_result = np.zeros_like(molarity_array)
+        for i, target_molarity in enumerate(molarity_array):
+            # Use target_molarity as initial guess for molality (reasonable approximation)
+            sol = fsolve(residual, x0=np.array([target_molarity]), args=(target_molarity,), xtol=tolerance, maxfev=maximum_iterations)
+            molality_result[i] = sol[0]
+        return molality_result
 
     key = salt_name.upper()
-    u_salt = MOLECULAR_WEIGHTS[key]
+    molecular_weight = MOLECULAR_WEIGHTS[key]
     with open(str(file_density)) as f:
-        p = json.load(f)[key]["density"]
+        parameters = json.load(f)[key]["density"]
     return np.asarray(_core.molarity_to_molality(
-        _to_list(c), float(T), u_salt,
-        p["C0"], p["C1"], p["C2"], p["C3"], p["C4"],
-        tol, int(max_iter),
+        _to_list(molarity), float(temperature), molecular_weight,
+        parameters["C0"], parameters["C1"], parameters["C2"], parameters["C3"], parameters["C4"],
+        tolerance, int(maximum_iterations),
     ))
 
 
 # ─── biased random-walk utilities ────────────────────────────────────────────
 
 def tau_calculator(
-    sig_exp: float,
-    sig_MD: float,
-    T: float,
-    Lbox: float,
-    N: float,
+    experimental_conductivity: float,
+    md_conductivity: float,
+    temperature: float,
+    box_length: float,
+    particle_count: float,
     hop_distance: float,
 ) -> float:
     """Mean time between proton-transfer events τ (s)."""
-    return _core.tau_calculator(sig_exp, sig_MD, T, Lbox, N, hop_distance)
+    return _core.tau_calculator(experimental_conductivity, md_conductivity, temperature, box_length, particle_count, hop_distance)
 
 
-def diffusion_adjustment(tau: float, delta_hop: float | None = None) -> float:
+def diffusion_adjustment(time_between_hops: float, hop_distance: float | None = None) -> float:
     """Diffusion-coefficient adjustment D_hop = δ²/(6τ) in m²/s."""
-    if delta_hop is None:
-        delta_hop = DELTA_HOP
-    return _core.diffusion_adjustment(tau, delta_hop)
+    if hop_distance is None:
+        hop_distance = DELTA_HOP
+    return _core.diffusion_adjustment(time_between_hops, hop_distance)
 
 
 # ─── data readers ─────────────────────────────────────────────────────────────
@@ -390,7 +444,13 @@ def read_data(path: str | Path, name: str, for_windows: bool = False) -> pd.Data
 
 def read_density(path: str | Path, salt_name: str) -> tuple[np.ndarray, np.ndarray]:
     """Read density data from an Excel sheet named *salt_name*."""
-    data = pd.read_excel(str(path), salt_name.upper()).to_numpy()
+    key = salt_name.upper()
+    if key not in MOLECULAR_WEIGHTS:
+        raise ValueError(
+            f"Salt name '{salt_name}' not found. Available salts: "
+            f"{', '.join(sorted(MOLECULAR_WEIGHTS.keys()))}."
+        )
+    data = pd.read_excel(str(path), key).to_numpy()
     return data[:, 0], data[:, 1:]
 
 
@@ -398,59 +458,59 @@ def read_conductivity(
     path: str | Path,
     salt_name: str,
     temperatures: np.ndarray,
-    concentrations: list[float],
-    correction: float = 1.0,
+    molalities: list[float],
+    correction_factor: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Read conductivity from an HDF5 file.
 
-    Expected structure: /{SALT}/{T}C/{c}/measurements with datasets
+    Expected structure: /{SALT}/{T}C/{molality}/measurements with datasets
     ``measured_temperature_c``, ``mol_per_kg``, ``electrical_conductivity_s_per_m``.
 
     Returns
     -------
-    conc_real : mean measured molality per concentration slot.
-    conductivity : 2-D array [n_conc × n_temp] in S/m.
+    molality_real : mean measured molality per molality slot.
+    conductivity : 2-D array [n_molality × n_temp] in S/m.
     """
-    conductivity = np.zeros((len(concentrations), temperatures.shape[0]))
-    conc_real = np.zeros(len(concentrations))
+    conductivity = np.zeros((len(molalities), temperatures.shape[0]))
+    molality_real = np.zeros(len(molalities))
 
     with h5.File(str(path), "r") as f:
-        for i, temp in enumerate(temperatures):
-            for j, conc in enumerate(concentrations):
-                dset_path = f"{salt_name.upper()}/{int(temp)}C/{conc:.1f}/measurements"
+        for i, temperature in enumerate(temperatures):
+            for j, molality in enumerate(molalities):
+                dset_path = f"{salt_name.upper()}/{int(temperature)}C/{molality:.1f}/measurements"
                 if dset_path in f:
                     dset = f[dset_path]
                     if isinstance(dset, h5.Dataset):
-                        conc_real[j] = dset["mol_per_kg"].mean()
-                        conductivity[j, i] = dset["electrical_conductivity_s_per_m"].mean() * correction
+                        molality_real[j] = dset["mol_per_kg"].mean()
+                        conductivity[j, i] = dset["electrical_conductivity_s_per_m"].mean() * correction_factor
                 else:
                     print(f"Path {dset_path} not found.")
 
-    return conc_real, conductivity
+    return molality_real, conductivity
 
 
 def retrieve_property(
-    temp: float,
+    temperature: float,
     base_folder: str | Path,
-    property: str,
+    property_name: str,
     group: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Collect a scalar property across molality sub-directories."""
     base_folder = Path(base_folder)
     molality_dirs = [d for d in os.listdir(base_folder) if d.startswith("molality_")]
-    molality, result, result_unc = [], [], []
+    molality_values, property_values, property_uncertainties = [], [], []
 
     for d in molality_dirs:
-        fp = base_folder / d / f"T_{int(temp)}" / "postprocessed.csv"
+        fp = base_folder / d / f"T_{int(temperature)}" / "postprocessed.csv"
         if fp.exists():
             df = pd.read_csv(str(fp))
-            mol_key = f"Molality {group}/[mol/kg]"
-            if property in df.columns:
-                molality.append(df[mol_key].iloc[0])
-                result.append(df[property].iloc[0])
-                result_unc.append(df[property].iloc[1])
+            molality_key = f"Molality {group}/[mol/kg]"
+            if property_name in df.columns:
+                molality_values.append(df[molality_key].iloc[0])
+                property_values.append(df[property_name].iloc[0])
+                property_uncertainties.append(df[property_name].iloc[1])
 
-    return np.array(molality), np.array(result), np.array(result_unc)
+    return np.array(molality_values), np.array(property_values), np.array(property_uncertainties)
 
 
 # ─── internal ─────────────────────────────────────────────────────────────────
