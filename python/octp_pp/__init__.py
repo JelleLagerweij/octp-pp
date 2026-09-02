@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Union
 
 import numpy as np
 import pandas as pd
@@ -101,10 +100,10 @@ class PP_OCTP:
         volume: str | Path | None = "volume.dat",
         density: str | Path | None = "density.dat",
         thermo_prop: str | Path | None = "nvt_prod.dat",
-        Diff_self: str | Path | None = "selfdiffusivity.dat",
-        Diff_Onsag: str | Path | None = "onsagercoefficient.dat",
+        diff_self: str | Path | None = "selfdiffusivity.dat",
+        diff_onsager: str | Path | None = "onsagercoefficient.dat",
         viscosity: str | Path | None = "viscosity.dat",
-        T_conduc: str | Path | None = "thermconductivity.dat",
+        thermal_conductivity: str | Path | None = "thermconductivity.dat",
         rdf: str | Path | None = "rdf.dat",
         bond_angle: str | Path | None = "bond_angle.dat",
         log: str | Path | None = "log.lammps",
@@ -113,10 +112,10 @@ class PP_OCTP:
         self.f_V = Path(volume if volume is not None else "volume.dat")
         self.f_density = Path(density if density is not None else "density.dat")
         self.f_thermo_prop = Path(thermo_prop if thermo_prop is not None else "nvt_prod.dat")
-        self.f_Ds = Path(Diff_self if Diff_self is not None else "selfdiffusivity.dat")
-        self.f_DO = Path(Diff_Onsag if Diff_Onsag is not None else "onsagercoefficient.dat")
+        self.f_Ds = Path(diff_self if diff_self is not None else "selfdiffusivity.dat")
+        self.f_DO = Path(diff_onsager if diff_onsager is not None else "onsagercoefficient.dat")
         self.f_visc = Path(viscosity if viscosity is not None else "viscosity.dat")
-        self.f_conT = Path(T_conduc if T_conduc is not None else "thermconductivity.dat")
+        self.f_conT = Path(thermal_conductivity if thermal_conductivity is not None else "thermconductivity.dat")
         self.f_rdf = Path(rdf if rdf is not None else "rdf.dat")
         self.f_bond_angle = Path(bond_angle if bond_angle is not None else "bond_angle.dat")
         self.f_log = Path(log if log is not None else "log.lammps")
@@ -124,15 +123,15 @@ class PP_OCTP:
     def changefit(
         self,
         margin: float = 0.1,
-        Minc: int = 15,
-        Mmax: int = 40,
-        er_max: float = 0.05,
+        min_window: int = 15,
+        max_window: int = 40,
+        max_error: float = 0.05,
     ) -> None:
         """Adjust fitting parameters used by :meth:`diff_calculator`."""
         self.margin = margin
-        self.Minc = Minc
-        self.Mmax = Mmax
-        self.er_max = er_max
+        self.min_window = min_window
+        self.max_window = max_window
+        self.max_error = max_error
 
     # ── internal figure helpers ───────────────────────────────────────────────
 
@@ -147,16 +146,16 @@ class PP_OCTP:
 
     # ── pre-flight check ──────────────────────────────────────────────────────
 
-    def check_succesfull(self, T_min: float) -> None:
-        """Drop runs whose production phase is shorter than *T_min* ns."""
-        good = []
+    def check_successful(self, minimum_duration_ns: float) -> None:
+        """Drop runs whose production phase is shorter than *minimum_duration_ns* ns."""
+        successful_runs = []
         for i, run in enumerate(self.f_runs):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
-            t = np.array(data["TimeStep"]) * self.dt
-            if t[-1] > T_min * 1e6:
-                good.append(run)
-        print(len(good), "statistically successful runs for", self.f_folder)
-        self.f_runs = good
+            time = np.array(data["TimeStep"]) * self.dt
+            if time[-1] > minimum_duration_ns * 1e6:
+                successful_runs.append(run)
+        print(len(successful_runs), "statistically successful runs for", self.f_folder)
+        self.f_runs = successful_runs
         self.f_file = [self.f_folder / run for run in self.f_runs]
 
     # ── mandatory properties ──────────────────────────────────────────────────
@@ -168,28 +167,28 @@ class PP_OCTP:
         yet been run.
         """
         # Volume and box size
-        V = np.array([
+        volume = np.array([
             _core.parse_volume_density(str(self.f_file[i] / self.f_V)) * 1e-30
             for i in range(len(self.f_file))
         ])
-        L = V ** (1 / 3)
-        self.V = V
-        self.L = L
-        self.results["Volume/[m^3]"] = self.repacking_results(V)
-        self.results["Box size/[m]"] = self.repacking_results(L)
+        box_length = volume ** (1 / 3)
+        self.volume = volume
+        self.box_length = box_length
+        self.results["Volume/[m^3]"] = self.repacking_results(volume)
+        self.results["Box size/[m]"] = self.repacking_results(box_length)
 
         # Temperature
-        T = np.zeros(len(self.f_file))
+        temperature = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
-            T_i = np.array(data["c_T"])
-            T[i] = float(np.mean(T_i))
+            temperature_i = np.array(data["c_T"])
+            temperature[i] = float(np.mean(temperature_i))
 
             if self.plotting:
-                t = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["TimeStep"]) * self.dt
                 fig = self._get_fig("temperature")
                 fig.add_trace(go.Scatter(
-                    x=t, y=T_i,
+                    x=time, y=temperature_i,
                     name=self.f_runs[i],
                     line=dict(color=_color(i)),
                 ))
@@ -203,18 +202,18 @@ class PP_OCTP:
             )
             self._show("temperature")
 
-        self.T = T
-        self.results["Temperature/[K]"] = [float(np.mean(T)), float(np.std(T)), len(self.f_file)]
+        self.temperature = temperature
+        self.results["Temperature/[K]"] = [float(np.mean(temperature)), float(np.std(temperature)), len(self.f_file)]
 
         # Particle counts from first run's log file
-        N_per_group = np.zeros(len(self.groups))
+        particle_count_per_group = np.zeros(len(self.groups))
         for i, group in enumerate(self.groups):
-            N_per_group[i] = _core.read_group_count(str(self.f_file[0] / self.f_log), group)
-        self.N_per_group = N_per_group
-        self.N_tot = float(np.sum(N_per_group))
+            particle_count_per_group[i] = _core.read_group_count(str(self.f_file[0] / self.f_log), group)
+        self.N_per_group = particle_count_per_group
+        self.N_tot = float(np.sum(particle_count_per_group))
 
         for i, group in enumerate(self.groups):
-            self.results["Number of " + group] = [N_per_group[i], 0, len(self.f_file)]
+            self.results["Number of " + group] = [particle_count_per_group[i], 0, len(self.f_file)]
 
         self.mandatory_ran = True
 
@@ -237,22 +236,22 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        p_l = []
+        pressure_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
-            p_i = np.array(data["c_P"]) * co.atm
-            p_l.append(float(np.mean(p_i)))
+            pressure_i = np.array(data["c_P"]) * co.atm
+            pressure_list.append(float(np.mean(pressure_i)))
 
             if self.plotting or plotting:
-                t = np.array(data["TimeStep"]) * self.dt
-                p_plot = (
-                    pd.DataFrame(p_i).ewm(span=mov_ave).mean().values.flatten()
-                    if mov_ave is not None else p_i
+                time = np.array(data["TimeStep"]) * self.dt
+                pressure_plot = (
+                    pd.DataFrame(pressure_i).ewm(span=mov_ave).mean().values.flatten()
+                    if mov_ave is not None else pressure_i
                 )
                 fig = self._get_fig("pressure")
                 fig.add_trace(go.Scatter(
-                    x=t, y=p_plot * 1e-5,
-                    name=f"{self.f_runs[i]}, p_ave={p_l[-1]*1e-5:.2f} bar",
+                    x=time, y=pressure_plot * 1e-5,
+                    name=f"{self.f_runs[i]}, p_ave={pressure_list[-1]*1e-5:.2f} bar",
                     line=dict(color=_color(i)),
                 ))
 
@@ -266,7 +265,7 @@ class PP_OCTP:
             self._show("pressure")
 
         self.results["Pressure/[Pa]"] = [
-            float(np.mean(p_l)), float(np.std(p_l)), len(self.f_file)
+            float(np.mean(pressure_list)), float(np.std(pressure_list)), len(self.f_file)
         ]
 
     def tot_energy(
@@ -279,22 +278,22 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        fact = unit_conversion
-        E_l = []
+        conversion_factor = unit_conversion
+        total_energy_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
-            E_i = np.array(data["v_TotEn"])
-            E_l.append(float(np.mean(E_i)))
+            total_energy_i = np.array(data["v_TotEn"])
+            total_energy_list.append(float(np.mean(total_energy_i)))
 
             if self.plotting or plotting:
-                t = np.array(data["TimeStep"]) * self.dt
-                E_plot = (
-                    pd.DataFrame(E_i).ewm(span=mov_ave).mean().values.flatten() * fact
-                    if mov_ave is not None else E_i * fact
+                time = np.array(data["TimeStep"]) * self.dt
+                total_energy_plot = (
+                    pd.DataFrame(total_energy_i).ewm(span=mov_ave).mean().values.flatten() * conversion_factor
+                    if mov_ave is not None else total_energy_i * conversion_factor
                 )
                 fig = self._get_fig("total energy")
                 fig.add_trace(go.Scatter(
-                    x=t, y=E_plot,
+                    x=time, y=total_energy_plot,
                     name=self.f_runs[i],
                     line=dict(color=_color(i)),
                 ))
@@ -309,7 +308,7 @@ class PP_OCTP:
             self._show("total energy")
 
         self.results["Tot Energy/[kJ]"] = [
-            float(np.mean(E_l)), float(np.std(E_l)), len(self.f_file)
+            float(np.mean(total_energy_list)), float(np.std(total_energy_list)), len(self.f_file)
         ]
 
     def pot_energy(
@@ -322,22 +321,22 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        fact = unit_conversion
-        E_l = []
+        conversion_factor = unit_conversion
+        potential_energy_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
-            E_i = np.array(data["v_PotEn"])
-            E_l.append(float(np.mean(E_i) * fact))
+            potential_energy_i = np.array(data["v_PotEn"])
+            potential_energy_list.append(float(np.mean(potential_energy_i) * conversion_factor))
 
             if self.plotting or plotting:
-                t = np.array(data["TimeStep"]) * self.dt
-                E_plot = (
-                    pd.DataFrame(E_i).ewm(span=mov_ave).mean().values.flatten() * fact
-                    if mov_ave is not None else E_i * fact
+                time = np.array(data["TimeStep"]) * self.dt
+                potential_energy_plot = (
+                    pd.DataFrame(potential_energy_i).ewm(span=mov_ave).mean().values.flatten() * conversion_factor
+                    if mov_ave is not None else potential_energy_i * conversion_factor
                 )
                 fig = self._get_fig("potential energy")
                 fig.add_trace(go.Scatter(
-                    x=t, y=E_plot,
+                    x=time, y=potential_energy_plot,
                     name=self.f_runs[i],
                     line=dict(color=_color(i)),
                 ))
@@ -352,7 +351,7 @@ class PP_OCTP:
             self._show("potential energy")
 
         self.results["Potential Energy/[kJ]"] = [
-            float(np.mean(E_l)), float(np.std(E_l)), len(self.f_file)
+            float(np.mean(potential_energy_list)), float(np.std(potential_energy_list)), len(self.f_file)
         ]
 
     def density(self) -> None:
@@ -360,12 +359,12 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        rho = [
+        density_list = [
             _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
             for i in range(len(self.f_file))
         ]
         self.results["Density/[kg/m^3]"] = [
-            float(np.mean(rho)), float(np.std(rho)), len(self.f_file)
+            float(np.mean(density_list)), float(np.std(density_list)), len(self.f_file)
         ]
 
     def molarity(self, group: str) -> None:
@@ -373,24 +372,32 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        if group not in self.groups:
+            raise ValueError(f"Group '{group}' not in groups: {self.groups}")
+
         idx = self.groups.index(group)
-        N = self.N_per_group[idx]
-        M = (N / co.N_A) / (self.V * 1000.0)
+        particle_count = self.N_per_group[idx]
+        molarity = (particle_count / co.N_A) / (self.volume * 1000.0)
         self.results[f"Molarity {group}/[mol/l]"] = [
-            float(np.mean(M)), float(np.std(M)), len(self.f_file)
+            float(np.mean(molarity)), float(np.std(molarity)), len(self.f_file)
         ]
 
-    def molality(self, group: str, group_solvent: str, u_solvent: float) -> None:
+    def molality(self, group: str, solvent_group: str, molecular_weight_solvent: float) -> None:
         """Compute molality of *group* in mol/kg_solvent."""
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        if group not in self.groups:
+            raise ValueError(f"Group '{group}' not in groups: {self.groups}")
+        if solvent_group not in self.groups:
+            raise ValueError(f"Solvent group '{solvent_group}' not in groups: {self.groups}")
+
         idx = self.groups.index(group)
-        N = self.N_per_group[idx]
-        idx_s = self.groups.index(group_solvent)
-        N_solv = self.N_per_group[idx_s]
-        m = N / (N_solv * (u_solvent / 1000.0))
-        self.results[f"Molality {group}/[mol/kg]"] = [float(m), 0, len(self.f_file)]
+        particle_count = self.N_per_group[idx]
+        idx_s = self.groups.index(solvent_group)
+        solvent_particle_count = self.N_per_group[idx_s]
+        molality = particle_count / (solvent_particle_count * (molecular_weight_solvent / 1000.0))
+        self.results[f"Molality {group}/[mol/kg]"] = [float(molality), 0, len(self.f_file)]
 
     # ── structural properties ─────────────────────────────────────────────────
 
@@ -399,7 +406,7 @@ class PP_OCTP:
         solvent: str = "wat",
         plotting: bool = False,
         mov_ave: int | None = None,
-        n_maxi: int = 3,
+        neighbor_count: int = 3,
     ) -> None:
         """Compute the coordination number for each group around *solvent*."""
         if not self.mandatory_ran:
@@ -409,84 +416,84 @@ class PP_OCTP:
             raise ValueError(f"Solvent '{solvent}' not in groups: {self.groups}")
 
         for i, group in enumerate(self.groups):
-            fig_name = f"RDF {group}-{solvent}"
+            figure_name = f"RDF {group}-{solvent}"
 
-            coord_pos = np.zeros(len(self.f_file))
-            coord_val = np.zeros(len(self.f_file))
+            coordination_position = np.zeros(len(self.f_file))
+            coordination_value = np.zeros(len(self.f_file))
 
-            if (self.plotting or plotting) and fig_name not in self.figures:
-                self.figures[fig_name] = make_subplots(
+            if (self.plotting or plotting) and figure_name not in self.figures:
+                self.figures[figure_name] = make_subplots(
                     specs=[[{"secondary_y": True}]]
                 )
-                self.figures[fig_name].update_layout(
-                    title=fig_name,
+                self.figures[figure_name].update_layout(
+                    title=figure_name,
                     xaxis_title="Radius (Å)",
                 )
-                self.figures[fig_name].update_yaxes(
+                self.figures[figure_name].update_yaxes(
                     title_text="g(r)", secondary_y=False
                 )
-                self.figures[fig_name].update_yaxes(
+                self.figures[figure_name].update_yaxes(
                     title_text="Coordination Number", secondary_y=True
                 )
 
             for k in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
-                r = np.array(data["Radius"])
+                radius = np.array(data["Radius"])
 
                 key = f"rdf__{group}_{solvent}"
                 alt = f"rdf__{solvent}_{group}"
                 if key in data:
-                    gr = np.array(data[key])
+                    radial_distribution = np.array(data[key])
                 elif alt in data:
-                    gr = np.array(data[alt])
+                    radial_distribution = np.array(data[alt])
                 else:
                     raise KeyError(f"RDF column not found for {group}-{solvent}")
 
-                num_dens = self.N_per_group[self.groups.index(solvent)] / (self.V[k] * 1e30)
+                number_density = self.N_per_group[self.groups.index(solvent)] / (self.volume[k] * 1e30)
 
                 if mov_ave is not None:
-                    gr = pd.DataFrame(gr).ewm(span=mov_ave).mean().values.flatten()
+                    radial_distribution = pd.DataFrame(radial_distribution).ewm(span=mov_ave).mean().values.flatten()
 
-                coord_run = 4.0 * np.pi * num_dens * inter.cumulative_simpson(
-                    r ** 2 * gr, x=r
+                coordination_run = 4.0 * np.pi * number_density * inter.cumulative_simpson(
+                    radius ** 2 * radial_distribution, x=radius
                 )
 
-                r_min_search = int(np.argmin(np.abs(r - 0.8)))
-                start = _core.local_maximum_finder(gr.tolist(), r_min_search, n_maxi)
-                stop = _core.local_maximum_finder(gr.tolist(), start, n_maxi)
+                radius_min_search = int(np.argmin(np.abs(radius - 0.8)))
+                start = _core.local_maximum_finder(radial_distribution.tolist(), radius_min_search, neighbor_count)
+                stop = _core.local_maximum_finder(radial_distribution.tolist(), start, neighbor_count)
 
-                imin = start + int(np.argmin(gr[start:stop]))
-                coord_pos[k] = r[imin]
-                coord_val[k] = coord_run[imin]
+                imin = start + int(np.argmin(radial_distribution[start:stop]))
+                coordination_position[k] = radius[imin]
+                coordination_value[k] = coordination_run[imin]
 
                 if self.plotting or plotting:
-                    fig = self.figures[fig_name]
+                    fig = self.figures[figure_name]
                     fig.add_trace(
-                        go.Scatter(x=r, y=gr, name=self.f_runs[k],
+                        go.Scatter(x=radius, y=radial_distribution, name=self.f_runs[k],
                                    line=dict(color=_color(k))),
                         secondary_y=False,
                     )
                     fig.add_trace(
-                        go.Scatter(x=r[:-1], y=coord_run, name=self.f_runs[k],
+                        go.Scatter(x=radius[:-1], y=coordination_run, name=self.f_runs[k],
                                    showlegend=False, line=dict(color=_color(k))),
                         secondary_y=True,
                     )
 
-            pos_rep = self.repacking_results(coord_pos)
-            val_rep = self.repacking_results(coord_val)
+            position_rep = self.repacking_results(coordination_position)
+            value_rep = self.repacking_results(coordination_value)
 
             self.results[f"Coord Number location {group}-{solvent} in m"] = [
-                pos_rep[0] * 1e-10, pos_rep[1] * 1e-10, len(self.f_file)
+                position_rep[0] * 1e-10, position_rep[1] * 1e-10, len(self.f_file)
             ]
-            self.results[f"Coord Number value {group}-{solvent}"] = val_rep
+            self.results[f"Coord Number value {group}-{solvent}"] = value_rep
 
             if self.plotting or plotting:
-                fig = self.figures[fig_name]
+                fig = self.figures[figure_name]
                 fig.add_trace(
                     go.Scatter(
-                        x=[pos_rep[0]], y=[val_rep[0]],
-                        error_x=dict(value=pos_rep[1], visible=True),
-                        error_y=dict(value=val_rep[1], visible=True),
+                        x=[position_rep[0]], y=[value_rep[0]],
+                        error_x=dict(value=position_rep[1], visible=True),
+                        error_y=dict(value=value_rep[1], visible=True),
                         mode="markers",
                         marker=dict(color="red", size=10),
                         name="Mean ± std",
@@ -496,7 +503,7 @@ class PP_OCTP:
                 fig.update_xaxes(range=[2, 8])
                 fig.update_yaxes(range=[0, None], secondary_y=False)
                 fig.update_yaxes(range=[0, None], secondary_y=True)
-                self._show(fig_name)
+                self._show(figure_name)
 
     def bond_angles(
         self,
@@ -542,37 +549,50 @@ class PP_OCTP:
         
         Args:
             plotting: Whether to generate plots
-            msd_type: Type of MSD to use. Options: MSD_xx, MSD_yy, MSD_zz, MSD_xy, 
-                     MSD_xz, MSD_yz, MSD_off, MSD_all, MSD_all2, MSD_bulkvisc
-                     Default: 'all'
+            msd_type: Type of MSD to use. Options: xx, yy, zz, xy, xz, yz, off, all, all2, bulkvisc
+                     Default: 'all', which uses a traceless pressure tensor as in:
+                     Jamali et al. 2019 https://doi.org/10.1021/acs.jcim.8b00939
+                     all2 uses the method taken from:
+                     Franco & Firoozabadi 2023 https://doi.org/10.1021/acs.jpcb.3c04994
+
+
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
+            
+        valid_msd_types = {"xx", "yy", "zz", "xy", "xz", "yz", "off", "all", "all2", "bulkvisc"}
+        if msd_type not in valid_msd_types:
+            raise ValueError(
+                f"Invalid msd_type {msd_type!r}. Expected one of: "
+                f"{', '.join(sorted(valid_msd_types))}."
+            )
+            
+        
 
-        visc = np.zeros(len(self.f_file))
+        viscosity = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
-            t = np.array(data["Time"])
-            fact = 1e-3 * 1.01325e-7 / self.T[i]
+            time = np.array(data["Time"])
+            conversion_factor = 1e-3 * 1.01325e-7 / self.temperature[i]
 
             msd_key = msd_type
             if not msd_key.startswith("MSD_"):
-                msd_key = f"MSD_{msd_key}"
+                msd_key = f"MSD_{msd_type}"
             
             msd_data = np.array(data[msd_key])
-            D, t_fit, fit = self.diff_calculator(t, msd_data)
-            visc[i] = D * fact
+            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data)
+            viscosity[i] = diffusion_coefficient * conversion_factor
 
             if self.plotting or plotting:
                 fig = self._get_fig(f"viscosity {msd_type}")
                 fig.add_trace(go.Scatter(
-                    x=t, y=np.abs(msd_data) * fact,
+                    x=time, y=np.abs(msd_data) * conversion_factor,
                     mode="markers", name=self.f_runs[i],
                     marker=dict(color=_color(i), size=4),
                 ))
                 fig.add_trace(go.Scatter(
-                    x=t_fit, y=fit * fact,
+                    x=time_fit, y=fit * conversion_factor,
                     mode="lines", showlegend=False,
                     line=dict(color=_color(i), dash="dot"),
                 ))
@@ -588,34 +608,34 @@ class PP_OCTP:
             )
             self._show(f"viscosity {msd_type}")
 
-        self.visc = visc
-        self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(visc)
+        self.visc = viscosity
+        self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(viscosity)
 
     def thermal_conductivity(self, plotting: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K))."""
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        T_con = np.zeros(len(self.f_file))
+        thermal_conductivity = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
-            t = np.array(data["Time"])
+            time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            fact = 6.9477e4 / (self.T[i] ** 2)
+            conversion_factor = 6.9477e4 / (self.temperature[i] ** 2)
 
-            D, t_fit, fit = self.diff_calculator(t, msd_all)
-            T_con[i] = D * fact
+            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all)
+            thermal_conductivity[i] = diffusion_coefficient * conversion_factor
 
             if self.plotting or plotting:
                 fig = self._get_fig("thermal conductivity")
                 fig.add_trace(go.Scatter(
-                    x=t, y=np.abs(msd_all) * fact,
+                    x=time, y=np.abs(msd_all) * conversion_factor,
                     mode="markers", name=self.f_runs[i],
                     marker=dict(color=_color(i), size=4),
                 ))
                 fig.add_trace(go.Scatter(
-                    x=t_fit, y=fit * fact,
+                    x=time_fit, y=fit * conversion_factor,
                     mode="lines", showlegend=False,
                     line=dict(color=_color(i), dash="dot"),
                 ))
@@ -631,7 +651,7 @@ class PP_OCTP:
             )
             self._show("thermal conductivity")
 
-        self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(T_con)
+        self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(thermal_conductivity)
 
     def self_diffusivity(
         self,
@@ -643,40 +663,40 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        D_YH = np.zeros(len(self.f_file))
+        yh_correction = np.zeros(len(self.f_file))
         if YH_correction:
             if not hasattr(self, "visc"):
                 self.viscosity()
             xi = 2.837297
-            D_YH = xi * co.k * self.T / (6.0 * np.pi * self.visc * self.L)
+            yh_correction = xi * co.k * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
 
-        A2m = 1e-10
-        fs2s = 1e-15
+        angstrom_to_meter = 1e-10
+        femtosecond_to_second = 1e-15
 
         for j, group in enumerate(self.groups):
-            N = self.N_per_group[j]
-            D_s = np.zeros(len(self.f_file))
+            particle_count = self.N_per_group[j]
+            self_diffusivity = np.zeros(len(self.f_file))
 
             for i in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
-                t = np.array(data["Time"])
-                selfdif = np.array(data[f"MSD__{group}"])
+                time = np.array(data["Time"])
+                mean_squared_displacement = np.array(data[f"MSD__{group}"])
 
-                length = self.L[i] / A2m if box_size_check else 0.0
-                fact = A2m ** 2 / (N * fs2s)
-                D, t_fit, fit = self.diff_calculator(t, selfdif, m=length)
-                D_s[i] = D * fact + D_YH[i]
+                box_length = self.box_length[i] / angstrom_to_meter if box_size_check else 0.0
+                conversion_factor = angstrom_to_meter ** 2 / (particle_count * femtosecond_to_second)
+                diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, box_length=box_length)
+                self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
 
                 if self.plotting or plotting:
                     fig_name = f"D_self {group}"
                     fig = self._get_fig(fig_name)
                     fig.add_trace(go.Scatter(
-                        x=t, y=selfdif * fact,
+                        x=time, y=mean_squared_displacement * conversion_factor,
                         mode="markers", name=self.f_runs[i],
                         marker=dict(color=_color(i), size=4),
                     ))
                     fig.add_trace(go.Scatter(
-                        x=t_fit, y=fit * fact,
+                        x=time_fit, y=fit * conversion_factor,
                         mode="lines", showlegend=False,
                         line=dict(color=_color(i), dash="dot"),
                     ))
@@ -698,7 +718,7 @@ class PP_OCTP:
                 if YH_correction
                 else f"Self diffusivity {group}/[m^2/s]"
             )
-            self.results[label] = self.repacking_results(D_s)
+            self.results[label] = self.repacking_results(self_diffusivity)
 
     def onsager_coeff(
         self,
@@ -709,62 +729,62 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        N_tot = self.N_tot
-        A2m = 1e-10
-        fs2s = 1e-15
+        total_particle_count = self.N_tot
+        angstrom_to_meter = 1e-10
+        femtosecond_to_second = 1e-15
 
-        for i, g1 in enumerate(self.groups):
-            for jj in range(len(self.groups) - i):
-                g2 = self.groups[i + jj]
-                D_O = np.zeros(len(self.f_file))
+        for i, group1 in enumerate(self.groups):
+            for j_offset in range(len(self.groups) - i):
+                group2 = self.groups[i + j_offset]
+                onsager_coefficient = np.zeros(len(self.f_file))
 
                 for k in range(len(self.f_file)):
                     data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
-                    t = np.array(data["Time"])
+                    time = np.array(data["Time"])
 
-                    key = f"MSD__{g1}_{g2}"
-                    alt = f"MSD__{g2}_{g1}"
+                    key = f"MSD__{group1}_{group2}"
+                    alt = f"MSD__{group2}_{group1}"
                     if key in data:
-                        diff = np.array(data[key])
+                        diffusivity_data = np.array(data[key])
                     elif alt in data:
-                        diff = np.array(data[alt])
+                        diffusivity_data = np.array(data[alt])
                     else:
                         raise KeyError(
-                            f"Onsager column not found for {g1}-{g2}"
+                            f"Onsager column not found for {group1}-{group2}"
                         )
 
-                    length = self.L[k] / A2m if box_size_check else 0.0
-                    fact = A2m ** 2 / (N_tot * fs2s)
-                    D, t_fit, fit = self.diff_calculator(t, diff, m=length)
-                    D_O[k] = D * fact
+                    box_length = self.box_length[k] / angstrom_to_meter if box_size_check else 0.0
+                    conversion_factor = angstrom_to_meter ** 2 / (total_particle_count * femtosecond_to_second)
+                    diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, box_length=box_length)
+                    onsager_coefficient[k] = diffusion_coefficient * conversion_factor
 
                     if self.plotting or plotting:
-                        fig_name = f"D_Onsag {g1} {g2}"
+                        fig_name = f"D_Onsag {group1} {group2}"
                         fig = self._get_fig(fig_name)
                         fig.add_trace(go.Scatter(
-                            x=t, y=np.abs(diff) * fact,
+                            x=time, y=np.abs(diffusivity_data) * conversion_factor,
                             mode="markers", name=self.f_runs[k],
                             marker=dict(color=_color(k), size=4),
                         ))
                         fig.add_trace(go.Scatter(
-                            x=t_fit, y=fit * fact,
+                            x=time_fit, y=fit * conversion_factor,
                             mode="lines", showlegend=False,
                             line=dict(color=_color(k), dash="dot"),
                         ))
 
                 if self.plotting or plotting:
-                    fig_name = f"D_Onsag {g1} {g2}"
+                    fig_name = f"D_Onsag {group1} {group2}"
                     fig = self._get_fig(fig_name)
                     fig.update_layout(
                         title=fig_name,
                         xaxis_title="time (fs)",
-                        yaxis_title=f"msd {g1} {g2} (m²)",
+                        yaxis_title=f"msd {group1} {group2} (m²)",
                         xaxis_type="log",
                         yaxis_type="log",
                     )
                     self._show(fig_name)
 
-                self.results[f"Onsager {g1}{g2}/[m^2/s]"] = self.repacking_results(D_O)
+                self.results[f"Onsager {group1}{group2}/[m^2/s]"] = self.repacking_results(onsager_coefficient)
 
     # ── output ────────────────────────────────────────────────────────────────
 
@@ -788,40 +808,133 @@ class PP_OCTP:
 
     def diff_calculator(
         self,
-        t: np.ndarray,
-        msd_in: np.ndarray,
-        m: float | None = None,
+        time: np.ndarray,
+        mean_squared_displacement: np.ndarray,
+        box_length: float | None = None,
     ) -> tuple[float, np.ndarray, np.ndarray]:
         """Fit MSD data to extract a transport coefficient.
 
         Thin wrapper around the Rust implementation.  Optionally warns when
-        the fitted MSD range is smaller than the simulation box (*m* is the
+        the fitted MSD range is smaller than the simulation box (*box_length* is the
         box length in Angstrom, passed as ``box_size_check``).
         """
-        D, t_fit, fit = _core.diff_calculator(
-            t.tolist(), msd_in.tolist(),
-            self.margin, self.Minc, self.Mmax, self.er_max,
+        diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+            time.tolist(), mean_squared_displacement.tolist(),
+            self.margin, self.min_window, self.max_window, self.max_error,
         )
-        if m is not None and not np.isnan(D):
-            msd_range = abs(float(msd_in[len(t_fit) - 1]) - float(msd_in[0]))
-            if msd_range < m ** 2:
+        if box_length is not None and not np.isnan(diffusion_coefficient):
+            msd_range = abs(float(mean_squared_displacement[len(time_fit) - 1]) - float(mean_squared_displacement[0]))
+            if msd_range < box_length ** 2:
                 print(
                     "MSD fit is smaller than simulation box",
-                    msd_range, "versus", m ** 2,
+                    msd_range, "versus", box_length ** 2,
                 )
-        return D, np.array(t_fit), np.array(fit)
+        return diffusion_coefficient, np.array(time_fit), np.array(fit)
 
-    def repacking_results(self, D_array: np.ndarray) -> list:
+    def repacking_results(self, transport_property_array: np.ndarray) -> list:
         """Return [nanmean, nanstd, n_finite] for an array of transport properties."""
-        mean, std, n = _core.repacking_results(D_array.tolist())
+        mean, std, n = _core.repacking_results(transport_property_array.tolist())
         return [mean, std, n]
+
+    def electrical_conductivity(
+        self,
+        ion_names: list[str],
+        ion_charges: list[float],
+        method: str = "nernst-einstein",
+        YH_correction: bool = True,
+    ) -> None:
+        """Compute electrical conductivity (S/m) using specified method.
+
+        Parameters
+        ----------
+        ion_names : list[str]
+            List of ion names.
+        ion_charges : list[float]
+            List of ion charges (in elementary charge units).
+        method : str
+            Method to use. One of:
+            - "direct": Onsager coefficients (requires Onsager results)
+            - "nernst-einstein": Nernst-Einstein formula (requires self-diffusivity results)
+            - "nernst-einstein-YH": Nernst-Einstein with YH correction
+            Default: "nernst-einstein"
+        YH_correction : bool
+            Whether to apply YH correction (only used with "nernst-einstein" method).
+            Default: True
+        """
+        valid_methods = {"direct", "nernst-einstein", "nernst-einstein-YH"}
+        if method not in valid_methods:
+            raise ValueError(
+                f"Invalid method '{method}'. Expected one of: "
+                f"{', '.join(sorted(valid_methods))}."
+            )
+
+        # Common setup
+        volume = unc.ufloat(
+            self.results["Volume/[m^3]"][0],  # type: ignore[arg-type]
+            self.results["Volume/[m^3]"][1],  # type: ignore[arg-type]
+        )
+        temperature = unc.ufloat(
+            self.results["Temperature/[K]"][0],  # type: ignore[arg-type]
+            self.results["Temperature/[K]"][1],  # type: ignore[arg-type]
+        )
+
+        if method == "direct":
+            # Onsager method
+            total_particle_count = sum(self.N_per_group)
+            prefactor = co.e ** 2 * total_particle_count / (co.k * temperature * volume)  # type: ignore[operator]
+
+            conductivity = unc.ufloat(0, 0)
+            for i, (name_i, charge_i) in enumerate(zip(ion_names, ion_charges)):
+                for j, (name_j, charge_j) in enumerate(zip(ion_names, ion_charges)):
+                    if j < i:
+                        continue
+                    key = f"Onsager {name_i}{name_j}/[m^2/s]"
+                    alt = f"Onsager {name_j}{name_i}/[m^2/s]"
+                    if key in self.results.columns:
+                        row = self.results[key]
+                    elif alt in self.results.columns:
+                        row = self.results[alt]
+                    else:
+                        raise KeyError(f"Onsager coefficient not found: '{key}'")
+
+                    onsager_coefficient = unc.ufloat(row[0], row[1])  # type: ignore[arg-type]
+                    partial_conductivity = onsager_coefficient * charge_i * charge_j * prefactor  # type: ignore[operator]
+                    label = f"sig {name_i}{name_j}/[S/m]"
+                    self.results[label] = [partial_conductivity.n, partial_conductivity.s, len(self.f_runs)]
+
+                    if i == j:
+                        conductivity += partial_conductivity  # type: ignore[operator]
+                    else:
+                        conductivity += 2 * partial_conductivity  # type: ignore[operator]
+
+            self.results["E conduct Ons/[S/m]"] = [
+                conductivity.n, conductivity.s, len(self.f_runs)
+            ]
+
+        elif method in ("nernst-einstein", "nernst-einstein-YH"):
+            # Nernst-Einstein method
+            particle_counts = [self.N_per_group[self.groups.index(n)] for n in ion_names]
+
+            # For nernst-einstein-YH method, force YH_correction=True
+            use_yh = YH_correction if method == "nernst-einstein" else True
+            correction_suffix = "YH_cor " if use_yh else ""
+
+            electrical_conductivity = unc.ufloat(0, 0)
+            for i, ion_name in enumerate(ion_names):
+                key = f"Self diffusivity {correction_suffix}{ion_name}/[m^2/s]"
+                diffusion_coefficient = unc.ufloat(self.results[key][0], self.results[key][1])  # type: ignore[arg-type]
+                electrical_conductivity += diffusion_coefficient * particle_counts[i] * (ion_charges[i] * co.e) ** 2 / (co.k * temperature * volume)  # type: ignore[operator]
+
+            self.results[f"E conduct NE{correction_suffix}/[S/m]"] = [
+                electrical_conductivity.n, electrical_conductivity.s, len(self.f_runs)
+            ]
 
 
 # ─── module-level helpers (mirror original API) ──────────────────────────────
 
-def local_maximum_finder(data: np.ndarray, search_start: int, n_maxi: int) -> int:
+def local_maximum_finder(data: np.ndarray, search_start: int, neighbor_count: int) -> int:
     """Find the first local maximum in *data* starting from *search_start*."""
-    return _core.local_maximum_finder(data.tolist(), search_start, n_maxi)
+    return _core.local_maximum_finder(data.tolist(), search_start, neighbor_count)
 
 
 def read(datafile: str | Path, export: str) -> pd.DataFrame:
@@ -831,81 +944,6 @@ def read(datafile: str | Path, export: str) -> pd.DataFrame:
     (the Rust parser avoids temporary files entirely).
     """
     return pd.DataFrame(_core.parse_octp_file(str(datafile)))
-
-
-def cond_NE(
-    octp_obj: PP_OCTP,
-    ion_names: list[str],
-    ion_charges: list[float],
-    YH_correction: bool = True,
-) -> None:
-    """Compute the Nernst–Einstein electrical conductivity (S/m)."""
-    N = [octp_obj.N_per_group[octp_obj.groups.index(n)] for n in ion_names]
-    V = unc.ufloat(
-        octp_obj.results["Volume/[m^3]"][0],  # type: ignore[arg-type]
-        octp_obj.results["Volume/[m^3]"][1],  # type: ignore[arg-type]
-    )
-    T = unc.ufloat(
-        octp_obj.results["Temperature/[K]"][0],  # type: ignore[arg-type]
-        octp_obj.results["Temperature/[K]"][1],  # type: ignore[arg-type]
-    )
-    cor = "YH_cor " if YH_correction else ""
-
-    sigma = unc.ufloat(0, 0)
-    for i, name in enumerate(ion_names):
-        key = f"Self diffusivity {cor}{name}/[m^2/s]"
-        Di = unc.ufloat(octp_obj.results[key][0], octp_obj.results[key][1])  # type: ignore[arg-type]
-        sigma += Di * N[i] * (ion_charges[i] * co.e) ** 2 / (co.k * T * V)  # type: ignore[operator]
-
-    octp_obj.results[f"E conduct NE{cor}/[S/m]"] = [
-        sigma.n, sigma.s, len(octp_obj.f_runs)
-    ]
-
-
-def cond_Ons(
-    octp_obj: PP_OCTP,
-    ion_names: list[str],
-    ion_charges: list[float],
-) -> None:
-    """Compute the Onsager electrical conductivity (S/m)."""
-    N = sum(octp_obj.N_per_group)
-    V = unc.ufloat(
-        octp_obj.results["Volume/[m^3]"][0],  # type: ignore[arg-type]
-        octp_obj.results["Volume/[m^3]"][1],  # type: ignore[arg-type]
-    )
-    T = unc.ufloat(
-        octp_obj.results["Temperature/[K]"][0],  # type: ignore[arg-type]
-        octp_obj.results["Temperature/[K]"][1],  # type: ignore[arg-type]
-    )
-    prefactor = co.e ** 2 * N / (co.k * T * V)  # type: ignore[operator]
-
-    sigma = unc.ufloat(0, 0)
-    for i, (name_i, z_i) in enumerate(zip(ion_names, ion_charges)):
-        for j, (name_j, z_j) in enumerate(zip(ion_names, ion_charges)):
-            if j < i:
-                continue
-            key = f"Onsager {name_i}{name_j}/[m^2/s]"
-            alt = f"Onsager {name_j}{name_i}/[m^2/s]"
-            if key in octp_obj.results.columns:
-                row = octp_obj.results[key]
-            elif alt in octp_obj.results.columns:
-                row = octp_obj.results[alt]
-            else:
-                raise KeyError(f"Onsager coefficient not found: '{key}'")
-
-            Ons = unc.ufloat(row[0], row[1])  # type: ignore[arg-type]
-            sig = Ons * z_i * z_j * prefactor  # type: ignore[operator]
-            label = f"sig {name_i}{name_j}/[S/m]"
-            octp_obj.results[label] = [sig.n, sig.s, len(octp_obj.f_runs)]
-
-            if i == j:
-                sigma += sig  # type: ignore[operator]
-            else:
-                sigma += 2 * sig  # type: ignore[operator]
-
-    octp_obj.results["E conduct Ons/[S/m]"] = [
-        sigma.n, sigma.s, len(octp_obj.f_runs)
-    ]
 
 
 def biassed_random_walk(
@@ -933,112 +971,112 @@ def biassed_random_walk(
 
     if molality_scn <= 0.0:
         df_exp = pd.read_excel(str(exp_data_file), sheet_name="Conductivity_Single_Component")
-        exp_m_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
-        exp_cond = df_exp.iloc[6:15, 32]
-        exp_cond_unc = df_exp.iloc[6:15, 33]
+        experimental_molality_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
+        experimental_conductivity = df_exp.iloc[6:15, 32]
+        experimental_conductivity_unc = df_exp.iloc[6:15, 33]
 
-        mol_oh_val = float(molality_oh)
+        molality_oh_value = float(molality_oh)
         mask = (
-            exp_m_oh.round(1) == round(mol_oh_val, 1)
-            if mol_oh_val < 1.25
-            else exp_m_oh.round(0) == float(round(mol_oh_val))
+            experimental_molality_oh.round(1) == round(molality_oh_value, 1)
+            if molality_oh_value < 1.25
+            else experimental_molality_oh.round(0) == float(round(molality_oh_value))
         )
         if not mask.any():
             if debug:
-                print(f"No experimental match for m(OH)={mol_oh_val:.3g}")
+                print(f"No experimental match for molality(OH)={molality_oh_value:.3g}")
             return
 
-        idx = exp_m_oh[mask].index[0]
-        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
+        idx = experimental_molality_oh[mask].index[0]
+        experimental_conductivity_value = unc.ufloat(experimental_conductivity.loc[idx], experimental_conductivity_unc.loc[idx])
         if debug:
             print(
-                f"Matched m(OH)_sim={mol_oh_val:.3g}, "
-                f"m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
-                f"σ_exp={sig_exp:.4g} S/m"
+                f"Matched molality(OH)_sim={molality_oh_value:.3g}, "
+                f"molality(OH)_exp={float(experimental_molality_oh.loc[idx]):.3g}, "
+                f"σ_exp={experimental_conductivity_value:.4g} S/m"
             )
     else:
         df_exp = pd.read_excel(str(exp_data_file), sheet_name="Conductivity_Mixed_Component")
-        exp_m_oh = pd.to_numeric(df_exp.iloc[5:49, 39], errors="coerce")
-        exp_m_scn = pd.to_numeric(df_exp.iloc[5:49, 41], errors="coerce")
-        exp_cond = pd.to_numeric(df_exp.iloc[5:49, 43], errors="coerce")
-        exp_cond_unc = pd.to_numeric(df_exp.iloc[5:49, 44], errors="coerce")
+        experimental_molality_oh = pd.to_numeric(df_exp.iloc[5:49, 39], errors="coerce")
+        experimental_molality_scn = pd.to_numeric(df_exp.iloc[5:49, 41], errors="coerce")
+        experimental_conductivity = pd.to_numeric(df_exp.iloc[5:49, 43], errors="coerce")
+        experimental_conductivity_unc = pd.to_numeric(df_exp.iloc[5:49, 44], errors="coerce")
 
-        mol_oh_val = float(molality_oh)
-        mol_scn_val = float(molality_scn)
+        molality_oh_value = float(molality_oh)
+        molality_scn_value = float(molality_scn)
         mask_oh = (
-            exp_m_oh.round(1) == round(mol_oh_val, 1)
-            if mol_oh_val < 1.25
-            else exp_m_oh.round(0) == float(round(mol_oh_val))
+            experimental_molality_oh.round(1) == round(molality_oh_value, 1)
+            if molality_oh_value < 1.25
+            else experimental_molality_oh.round(0) == float(round(molality_oh_value))
         )
         mask_scn = (
-            exp_m_scn.round(1) == round(mol_scn_val, 1)
-            if mol_scn_val < 1.25
-            else exp_m_scn.round(0) == float(round(mol_scn_val))
+            experimental_molality_scn.round(1) == round(molality_scn_value, 1)
+            if molality_scn_value < 1.25
+            else experimental_molality_scn.round(0) == float(round(molality_scn_value))
         )
         mask = mask_oh & mask_scn
         if not mask.any():
             if debug:
                 print(
-                    f"No experimental match for m(OH)={mol_oh_val:.3g}, "
-                    f"m(SCN)={mol_scn_val:.3g}"
+                    f"No experimental match for molality(OH)={molality_oh_value:.3g}, "
+                    f"molality(SCN)={molality_scn_value:.3g}"
                 )
             return
 
-        idx = exp_m_oh[mask].index[0]
-        sig_exp = unc.ufloat(exp_cond.loc[idx], exp_cond_unc.loc[idx])
+        idx = experimental_molality_oh[mask].index[0]
+        experimental_conductivity_value = unc.ufloat(experimental_conductivity.loc[idx], experimental_conductivity_unc.loc[idx])
         if debug:
             print(
-                f"Matched m(OH)_sim={mol_oh_val:.3g}, "
-                f"m(OH)_exp={float(exp_m_oh.loc[idx]):.3g}, "
-                f"m(SCN)_sim={mol_scn_val:.3g}, "
-                f"m(SCN)_exp={float(exp_m_scn.loc[idx]):.3g}, "
-                f"σ_exp={sig_exp} S/m"
+                f"Matched molality(OH)_sim={molality_oh_value:.3g}, "
+                f"molality(OH)_exp={float(experimental_molality_oh.loc[idx]):.3g}, "
+                f"molality(SCN)_sim={molality_scn_value:.3g}, "
+                f"molality(SCN)_exp={float(experimental_molality_scn.loc[idx]):.3g}, "
+                f"σ_exp={experimental_conductivity_value} S/m"
             )
 
-    chemical_species = mixture.groups
-    if "OH" in chemical_species:
+    groups = mixture.groups
+    if "OH" in groups:
         hopping_species = "OH"
-    elif "H3O" in chemical_species:
+    elif "H3O" in groups:
         hopping_species = "H3O"
     else:
         raise ValueError("No hopping species (OH or H3O) found in groups")
 
-    hopping_idx = chemical_species.index(hopping_species)
-    N_hop = mixture.N_per_group[hopping_idx]
-    hopping_charge = _hf.ION_CHARGES.get(hopping_species.upper(), 0)
-    q = _hf.Q_BACK[hopping_species]
-    n = _hf.REACTION_SITES[hopping_species]
-    delta_hop = _hf.DELTA_HOP
+    hopping_species_index = groups.index(hopping_species)
+    hopping_species_count = mixture.N_per_group[hopping_species_index]
+    hopping_species_charge = _hf.ION_CHARGES.get(hopping_species.upper(), 0)
+    back_reaction_coefficient = _hf.Q_BACK[hopping_species]
+    reaction_sites_count = _hf.REACTION_SITES[hopping_species]
+    hop_distance = _hf.DELTA_HOP
 
-    V = unc.ufloat(mixture.results["Volume/[m^3]"][0], mixture.results["Volume/[m^3]"][1])  # type: ignore[arg-type]
-    T = unc.ufloat(mixture.results["Temperature/[K]"][0], mixture.results["Temperature/[K]"][1])  # type: ignore[arg-type]
-    sig_cmd = unc.ufloat(
+    volume = unc.ufloat(mixture.results["Volume/[m^3]"][0], mixture.results["Volume/[m^3]"][1])  # type: ignore[arg-type]
+    temperature = unc.ufloat(mixture.results["Temperature/[K]"][0], mixture.results["Temperature/[K]"][1])  # type: ignore[arg-type]
+    md_conductivity = unc.ufloat(
         mixture.results["E conduct Ons/[S/m]"][0],  # type: ignore[arg-type]
         mixture.results["E conduct Ons/[S/m]"][1],  # type: ignore[arg-type]
     )
-    cor = "YH_cor "
-    diff = unc.ufloat(
-        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][0],  # type: ignore[arg-type]
-        mixture.results[f"Self diffusivity {cor}{hopping_species}/[m^2/s]"][1],  # type: ignore[arg-type]
+    correlation_prefix = "YH_cor "
+    self_diffusivity = unc.ufloat(
+        mixture.results[f"Self diffusivity {correlation_prefix}{hopping_species}/[m^2/s]"][0],  # type: ignore[arg-type]
+        mixture.results[f"Self diffusivity {correlation_prefix}{hopping_species}/[m^2/s]"][1],  # type: ignore[arg-type]
     )
-    ons = unc.ufloat(
+    onsager_coefficient = unc.ufloat(
         mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][0],  # type: ignore[arg-type]
         mixture.results[f"Onsager {hopping_species}{hopping_species}/[m^2/s]"][1],  # type: ignore[arg-type]
     )
 
-    delta_sig = sig_exp - sig_cmd  # type: ignore[operator]
-    ons_BRW  = co.k * T * V * delta_sig / (mixture.N_tot * co.e**2 * hopping_charge**2)  # type: ignore[operator]
-    diff_BRW = co.k * T * V * delta_sig / (N_hop    * co.e**2 * hopping_charge**2)  # type: ignore[operator]
-    bias = (n - n * q) / (n + n * q - 2)
-    ion_lifetime_BRW = (
-        bias * (delta_hop**2 / 6)
-        * (N_hop * co.e**2 * hopping_charge**2)  # type: ignore[operator]
-        / (co.k * T * V * delta_sig)  # type: ignore[operator]
+    conductivity_difference = experimental_conductivity_value - md_conductivity  # type: ignore[operator]
+    onsager_coefficient_brw = co.k * temperature * volume * conductivity_difference / (mixture.N_tot * co.e**2 * hopping_species_charge**2)  # type: ignore[operator]
+    diffusivity_brw = co.k * temperature * volume * conductivity_difference / (hopping_species_count * co.e**2 * hopping_species_charge**2)  # type: ignore[operator]
+    bias_factor = (reaction_sites_count - reaction_sites_count * back_reaction_coefficient) / (reaction_sites_count + reaction_sites_count * back_reaction_coefficient - 2)
+    ion_lifetime_brw = (
+        bias_factor * (hop_distance**2 / 6)
+        * (hopping_species_count * co.e**2 * hopping_species_charge**2)  # type: ignore[operator]
+        / (co.k * temperature * volume * conductivity_difference)  # type: ignore[operator]
     )
 
-    nr = len(mixture.f_runs)
-    mixture.results[f"lifetime {hopping_species}/[s]"]             = [ion_lifetime_BRW.n, ion_lifetime_BRW.s, nr]
-    mixture.results[f"Ons BRW {hopping_species}/[m^2/s]"]          = [ons_BRW.n,          ons_BRW.s,          nr]
-    mixture.results[f"Ons CBRW {hopping_species}/[m^2/s]"]         = [(ons + ons_BRW).n,  (ons + ons_BRW).s,  nr]
-    mixture.results[f"Diff BRW {hopping_species}/[m^2/s]"]         = [diff_BRW.n,         diff_BRW.s,         nr]
-    mixture.results[f"Diff CBRW {cor}{hopping_species}/[m^2/s]"]   = [(diff + diff_BRW).n, (diff + diff_BRW).s, nr]
+    sample_count = len(mixture.f_runs)
+    mixture.results[f"lifetime {hopping_species}/[s]"] = [ion_lifetime_brw.n, ion_lifetime_brw.s, sample_count]
+    mixture.results[f"Ons BRW {hopping_species}/[m^2/s]"] = [onsager_coefficient_brw.n, onsager_coefficient_brw.s, sample_count]
+    mixture.results[f"Ons CBRW {hopping_species}/[m^2/s]"] = [(onsager_coefficient + onsager_coefficient_brw).n, (onsager_coefficient + onsager_coefficient_brw).s, sample_count]
+    mixture.results[f"Diff BRW {hopping_species}/[m^2/s]"] = [diffusivity_brw.n, diffusivity_brw.s, sample_count]
+    mixture.results[f"Diff CBRW {correlation_prefix}{hopping_species}/[m^2/s]"] = [(self_diffusivity + diffusivity_brw).n, (self_diffusivity + diffusivity_brw).s, sample_count]

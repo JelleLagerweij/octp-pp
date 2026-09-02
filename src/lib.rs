@@ -275,24 +275,24 @@ fn read_group_count(log_path: &str, group_name: &str) -> PyResult<u64> {
 // ─── numerical routines ──────────────────────────────────────────────────────
 
 /// Find the index of the first local maximum in `data` starting from
-/// `search_start`, where "local" means strictly greater than the `n_maxi`
-/// neighbours on each side.  Returns `n_maxi + search_start` if no maximum
+/// `search_start`, where "local" means strictly greater than the `neighbor_count`
+/// neighbours on each side.  Returns `neighbor_count + search_start` if no maximum
 /// is found (same fallback as the original Python implementation).
 #[pyfunction]
-fn local_maximum_finder(data: Vec<f64>, search_start: usize, n_maxi: usize) -> usize {
-    let fallback = n_maxi + search_start;
+fn local_maximum_finder(data: Vec<f64>, search_start: usize, neighbor_count: usize) -> usize {
+    let fallback = neighbor_count + search_start;
     let len = data.len();
 
-    if len < 2 * n_maxi + 1 {
+    if len < 2 * neighbor_count + 1 {
         return fallback;
     }
 
-    let lo = n_maxi + search_start;
-    let hi = len.saturating_sub(n_maxi);
+    let lo = neighbor_count + search_start;
+    let hi = len.saturating_sub(neighbor_count);
 
     for idx in lo..hi {
         let v = data[idx];
-        if (1..=n_maxi).all(|k| v > data[idx - k] && v > data[idx + k]) {
+        if (1..=neighbor_count).all(|k| v > data[idx - k] && v > data[idx + k]) {
             return idx;
         }
     }
@@ -315,7 +315,7 @@ fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
 /// Fit MSD vs time data to extract a transport coefficient.
 ///
 /// Searches all start/length windows (i, j) within the margin-trimmed
-/// region whose log-log slope is within `er_max` of 1.  Among qualifying
+/// region whose log-log slope is within `max_error` of 1.  Among qualifying
 /// windows, picks the one whose slope is closest to 1, then performs a
 /// final linear regression on the raw (non-log) data to extract the slope D.
 ///
@@ -324,49 +324,49 @@ fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
 /// This is a direct translation of the original `diff_calculator` method.
 #[pyfunction]
 fn diff_calculator(
-    t: Vec<f64>,
+    time: Vec<f64>,
     msd_in: Vec<f64>,
     margin: f64,
-    minc: usize,
-    mmax: usize,
-    er_max: f64,
+    min_window: usize,
+    max_window: usize,
+    max_error: f64,
 ) -> (f64, Vec<f64>, Vec<f64>) {
-    let n = t.len();
+    let n = time.len();
     if n == 0 || msd_in.len() != n {
         return (f64::NAN, Vec::new(), Vec::new());
     }
 
-    let t_log: Vec<f64> = t.iter().map(|x| x.log10()).collect();
+    let time_log: Vec<f64> = time.iter().map(|x| x.log10()).collect();
     let msd_log: Vec<f64> = msd_in.iter().map(|x| x.abs().log10()).collect();
 
     let i_min = (margin * n as f64) as usize;
     let i_max = ((1.0 - margin) * n as f64) as usize;
 
-    let outer_end = i_max.saturating_sub(minc);
+    let outer_end = i_max.saturating_sub(min_window);
 
     let mut ibest: Option<usize> = None;
     let mut jbest: Option<usize> = None;
     let mut mbest = 0.0f64;
 
     for i in i_min..outer_end {
-        // original: skip if t[i] == t[i+1]
-        if i + 1 < n && (t[i] - t[i + 1]).abs() < f64::EPSILON * t[i].abs().max(1.0) {
+        // original: skip if time[i] == time[i+1]
+        if i + 1 < n && (time[i] - time[i + 1]).abs() < f64::EPSILON * time[i].abs().max(1.0) {
             continue;
         }
 
-        // j_upper = int((1-margin)*n) - Minc - i
-        let j_upper = i_max.saturating_sub(minc).saturating_sub(i);
-        let j_end = mmax.min(j_upper);
+        // j_upper = int((1-margin)*n) - min_window - i
+        let j_upper = i_max.saturating_sub(min_window).saturating_sub(i);
+        let j_end = max_window.min(j_upper);
 
-        for j in minc..j_end {
+        for j in min_window..j_end {
             if i + j > n {
                 break;
             }
-            let (slope, _) = linreg(&t_log[i..i + j], &msd_log[i..i + j]);
+            let (slope, _) = linreg(&time_log[i..i + j], &msd_log[i..i + j]);
             if slope.is_nan() || slope.is_infinite() {
                 continue;
             }
-            if slope > 1.0 - er_max && slope < 1.0 + er_max {
+            if slope > 1.0 - max_error && slope < 1.0 + max_error {
                 if ibest.is_none() || (slope - 1.0).abs() < (mbest - 1.0).abs() {
                     mbest = slope;
                     ibest = Some(i);
@@ -378,13 +378,13 @@ fn diff_calculator(
 
     match (ibest, jbest) {
         (Some(i), Some(j)) => {
-            let t_fit = t[i..i + j].to_vec();
+            let time_fit = time[i..i + j].to_vec();
             let msd_fit = msd_in[i..i + j].to_vec();
-            let (d, b) = linreg(&t_fit, &msd_fit);
-            let fit: Vec<f64> = t_fit.iter().map(|&ti| d * ti + b).collect();
-            (d, t_fit, fit)
+            let (d, b) = linreg(&time_fit, &msd_fit);
+            let fit: Vec<f64> = time_fit.iter().map(|&time_i| d * time_i + b).collect();
+            (d, time_fit, fit)
         }
-        _ => (f64::NAN, vec![t[0]], vec![msd_in[0]]),
+        _ => (f64::NAN, vec![time[0]], vec![msd_in[0]]),
     }
 }
 
@@ -467,87 +467,87 @@ where
 
 /// Kell (1975) water density in kg/m³ as a function of temperature in °C.
 #[inline]
-fn kell_water_density(tc: f64) -> f64 {
-    (((((-2.8054253e-10 * tc + 1.0556302e-7) * tc - 4.6170461e-5) * tc
+fn kell_water_density(temperature_c: f64) -> f64 {
+    (((((-2.8054253e-10 * temperature_c + 1.0556302e-7) * temperature_c - 4.6170461e-5) * temperature_c
         - 7.9870401e-3)
-        * tc
+        * temperature_c
         + 16.945176)
-        * tc
+        * temperature_c
         + 999.83952)
-        / (1.0 + 0.01687985 * tc)
+        / (1.0 + 0.01687985 * temperature_c)
 }
 
-/// Salt mass fraction from molality (mol/kg water) and MW (g/mol).
+/// Salt mass fraction from molality (mol/kg water) and molecular weight (g/mol).
 #[inline]
-fn ww_from_molality(m: f64, u_salt: f64) -> f64 {
-    (m * u_salt) / (m * u_salt + 1000.0)
+fn mass_fraction_from_molality(molality: f64, molecular_weight: f64) -> f64 {
+    (molality * molecular_weight) / (molality * molecular_weight + 1000.0)
 }
 
-/// Laliberte (2007) solution density (kg/m³) for a single (tc [°C], ww) point.
+/// Laliberte (2007) solution density (kg/m³) for a single (temperature_c [°C], mass_fraction) point.
 #[inline]
-fn laliberte_rho_scalar(tc: f64, ww: f64, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) -> f64 {
-    let rho_wat = kell_water_density(tc);
+fn laliberte_density_scalar(temperature_c: f64, mass_fraction: f64, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) -> f64 {
+    let rho_wat = kell_water_density(temperature_c);
     let appvol =
-        (ww + c2 + c3 * tc) / ((c0 * ww + c1) * (1e-6 * (tc + c4).powi(2)).exp());
-    1.0 / (ww * appvol + (1.0 - ww) / rho_wat)
+        (mass_fraction + c2 + c3 * temperature_c) / ((c0 * mass_fraction + c1) * (1e-6 * (temperature_c + c4).powi(2)).exp());
+    1.0 / (mass_fraction * appvol + (1.0 - mass_fraction) / rho_wat)
 }
 
-/// Dewane molar-conductivity polynomial Λ(c).
+/// Dewane molar-conductivity polynomial Λ(molarity).
 /// Coefficients order: [L0, S, e, A, B, C, D, E, F, G].
 #[inline]
-fn dewane_poly(p: &[f64], c: f64) -> f64 {
-    p[0] - p[1] * c.sqrt()
-        + p[2] * c * c.log10()
-        + p[3] * c
-        + p[4] * c.powf(1.5)
-        + p[5] * c * c
-        + p[6] * c.powf(2.5)
-        + p[7] * c * c * c
-        + p[8] * c * c * c * c
-        + p[9] * c * c * c * c * c
+fn dewane_poly(p: &[f64], molarity: f64) -> f64 {
+    p[0] - p[1] * molarity.sqrt()
+        + p[2] * molarity * molarity.log10()
+        + p[3] * molarity
+        + p[4] * molarity.powf(1.5)
+        + p[5] * molarity * molarity
+        + p[6] * molarity.powf(2.5)
+        + p[7] * molarity * molarity * molarity
+        + p[8] * molarity * molarity * molarity * molarity
+        + p[9] * molarity * molarity * molarity * molarity * molarity
 }
 
 // ─── Laliberte (2007) density / viscosity ────────────────────────────────────
 
 /// Density (kg/m³) and molarity (mol/L) of a salt solution via Laliberte (2007).
 ///
-/// Arrays `t_k` and `m_mol_kg` must have the same length.
+/// Arrays `temperature` and `molality` must have the same length.
 /// `c0`–`c4` are the Laliberte density fit parameters.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn laliberte_density(
-    t_k: Vec<f64>,
-    m_mol_kg: Vec<f64>,
-    u_salt: f64,
+    temperature: Vec<f64>,
+    molality: Vec<f64>,
+    molecular_weight: f64,
     c0: f64,
     c1: f64,
     c2: f64,
     c3: f64,
     c4: f64,
 ) -> PyResult<(Vec<f64>, Vec<f64>)> {
-    if t_k.len() != m_mol_kg.len() {
+    if temperature.len() != molality.len() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "T and m must have the same length",
+            "temperature and molality must have the same length",
         ));
     }
-    let t = Array1::from(t_k);
-    let m = Array1::from(m_mol_kg);
+    let t = Array1::from(temperature);
+    let m = Array1::from(molality);
     let n = t.len();
-    let mut rho = Array1::<f64>::zeros(n);
+    let mut density = Array1::<f64>::zeros(n);
     let mut molarity = Array1::<f64>::zeros(n);
 
-    Zip::from(&mut rho)
+    Zip::from(&mut density)
         .and(&mut molarity)
         .and(&t)
         .and(&m)
-        .for_each(|r, mol, &ti, &mi| {
-            let tc = ti - 273.15;
-            let ww = ww_from_molality(mi, u_salt);
-            *r = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
-            *mol = ww * *r / u_salt; // mol/L: (g_salt/g_soln)*(g_soln/L)/(g_salt/mol)
+        .for_each(|density_val, molarity_val, &temperature_val, &molality_val| {
+            let temperature_c = temperature_val - 273.15;
+            let mass_fraction = mass_fraction_from_molality(molality_val, molecular_weight);
+            *density_val = laliberte_density_scalar(temperature_c, mass_fraction, c0, c1, c2, c3, c4);
+            *molarity_val = mass_fraction * *density_val / molecular_weight; // mol/L: (g_salt/g_soln)*(g_soln/L)/(g_salt/mol)
         });
 
-    Ok((rho.into_raw_vec_and_offset().0, molarity.into_raw_vec_and_offset().0))
+    Ok((density.into_raw_vec_and_offset().0, molarity.into_raw_vec_and_offset().0))
 }
 
 /// Dynamic viscosity (Pa·s) of a salt solution via Laliberte (2007).
@@ -556,9 +556,9 @@ fn laliberte_density(
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn laliberte_viscosity(
-    t_k: Vec<f64>,
-    m_mol_kg: Vec<f64>,
-    u_salt: f64,
+    temperature: Vec<f64>,
+    molality: Vec<f64>,
+    molecular_weight: f64,
     v1: f64,
     v2: f64,
     v3: f64,
@@ -566,29 +566,29 @@ fn laliberte_viscosity(
     v5: f64,
     v6: f64,
 ) -> PyResult<Vec<f64>> {
-    if t_k.len() != m_mol_kg.len() {
+    if temperature.len() != molality.len() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "T and m must have the same length",
+            "temperature and molality must have the same length",
         ));
     }
-    let t = Array1::from(t_k);
-    let m = Array1::from(m_mol_kg);
+    let t = Array1::from(temperature);
+    let m = Array1::from(molality);
     let n = t.len();
-    let mut result = Array1::<f64>::zeros(n);
+    let mut viscosity = Array1::<f64>::zeros(n);
 
-    Zip::from(&mut result)
+    Zip::from(&mut viscosity)
         .and(&t)
         .and(&m)
-        .for_each(|r, &ti, &mi| {
-            let tc = ti - 273.15;
-            let ww = ww_from_molality(mi, u_salt);
-            let visc_wat = (tc + 245.9996) / ((0.055943 * tc + 5.284245) * tc + 137.3664);
-            let visc_sol =
-                ((v1 * ww.powf(v2) + v3) / (tc * v4 + 1.0)).exp() / (v5 * ww.powf(v6) + 1.0);
-            *r = visc_sol.powf(ww) * visc_wat.powf(1.0 - ww) * 1e-3; // Pa·s
+        .for_each(|viscosity_val, &temperature_val, &molality_val| {
+            let temperature_c = temperature_val - 273.15;
+            let mass_fraction = mass_fraction_from_molality(molality_val, molecular_weight);
+            let viscosity_water = (temperature_c + 245.9996) / ((0.055943 * temperature_c + 5.284245) * temperature_c + 137.3664);
+            let viscosity_solution =
+                ((v1 * mass_fraction.powf(v2) + v3) / (temperature_c * v4 + 1.0)).exp() / (v5 * mass_fraction.powf(v6) + 1.0);
+            *viscosity_val = viscosity_solution.powf(mass_fraction) * viscosity_water.powf(1.0 - mass_fraction) * 1e-3; // Pa·s
         });
 
-    Ok(result.into_raw_vec_and_offset().0)
+    Ok(viscosity.into_raw_vec_and_offset().0)
 }
 
 
@@ -598,15 +598,15 @@ fn laliberte_viscosity(
 /// electrical conductivity in S/m.
 ///
 /// # Arguments
-/// * `c`      – molarity values in mol/L (same length as the desired output)
+/// * `molarity` – molarity values in mol/L (same length as the desired output)
 /// * `limits` – 5 concentration limits defining 4 contiguous segments
 /// * `coeffs` – 40 polynomial coefficients, row-major:
 ///              4 segments × 10 coefficients each [L0, S, e, A, B, C, D, E, F, G]
 ///
 /// # Returns
-/// σ = Λ(c) × c / 10  in S/m.
+/// σ = Λ(molarity) × molarity / 10  in S/m.
 #[pyfunction]
-fn dewane_eval(c: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<f64>> {
+fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<f64>> {
     if limits.len() != 5 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
             "limits must have exactly 5 values (defining 4 segments)",
@@ -617,30 +617,30 @@ fn dewane_eval(c: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<
             "coeffs must have exactly 40 values (4 segments × 10 coefficients)",
         ));
     }
-    let c_arr = Array1::from(c);
-    let n = c_arr.len();
-    let mut result = Array1::<f64>::zeros(n);
+    let molarity_arr = Array1::from(molarity);
+    let n = molarity_arr.len();
+    let mut conductivity = Array1::<f64>::zeros(n);
 
-    for (s, &ci) in result.iter_mut().zip(c_arr.iter()) {
+    for (conductivity_val, &molarity_val) in conductivity.iter_mut().zip(molarity_arr.iter()) {
         let mut found = false;
         for seg in 0..4usize {
-            if limits[seg] < ci && ci <= limits[seg + 1] {
+            if limits[seg] < molarity_val && molarity_val <= limits[seg + 1] {
                 let p = &coeffs[seg * 10..(seg + 1) * 10];
-                *s = dewane_poly(p, ci) * ci / 10.0;
+                *conductivity_val = dewane_poly(p, molarity_val) * molarity_val / 10.0;
                 found = true;
                 break;
             }
         }
         if !found {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "concentration {ci:.4e} mol/L is outside Dewane bounds \
+                "molarity {molarity_val:.4e} mol/L is outside Dewane bounds \
                  [{:.4e}, {:.4e}]",
                 limits[0], limits[4]
             )));
         }
     }
 
-    Ok(result.into_raw_vec_and_offset().0)
+    Ok(conductivity.into_raw_vec_and_offset().0)
 }
 
 // ─── KOH Gilliam combined conductivity ───────────────────────────────────────
@@ -656,69 +656,69 @@ fn dewane_eval(c: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn koh_gilliam_eval(
-    t_k: Vec<f64>,
-    m_mol_kg: Vec<f64>,
-    u_salt: f64,
+    temperature: Vec<f64>,
+    molality: Vec<f64>,
+    molecular_weight: f64,
     c0: f64,
     c1: f64,
     c2: f64,
     c3: f64,
     c4: f64,
 ) -> PyResult<Vec<f64>> {
-    if t_k.len() != m_mol_kg.len() {
+    if temperature.len() != molality.len() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "T and m must have the same length",
+            "temperature and molality must have the same length",
         ));
     }
-    const T_THRESHOLD: f64 = 273.15 + 80.0;
+    const TEMPERATURE_THRESHOLD: f64 = 273.15 + 80.0;
 
-    let t = Array1::from(t_k);
-    let m = Array1::from(m_mol_kg);
+    let t = Array1::from(temperature);
+    let m = Array1::from(molality);
     let n = t.len();
-    let mut result = Array1::<f64>::zeros(n);
+    let mut conductivity = Array1::<f64>::zeros(n);
 
-    Zip::from(&mut result)
+    Zip::from(&mut conductivity)
         .and(&t)
         .and(&m)
-        .for_each(|r, &ti, &mi| {
-            let ww = ww_from_molality(mi, u_salt);
-            let sig_cm = if ti < T_THRESHOLD {
-                // Low-T: Gilliam polynomial in molarity M [mol/L]
-                let tc = ti - 273.15;
-                let rho = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
-                let big_m = ww * rho / u_salt; // mol/L
-                const A: f64 = -2.041;
-                const B: f64 = -0.0028;
-                const C: f64 = 0.005332;
-                const D: f64 = 207.2;
-                const E: f64 = 0.001043;
-                const F: f64 = -3e-7;
-                A * big_m
-                    + B * big_m * big_m
-                    + C * big_m * ti
-                    + D * big_m / ti
-                    + E * big_m * big_m * big_m
-                    + F * (ti * big_m).powi(2)
+        .for_each(|conductivity_val, &temperature_val, &molality_val| {
+            let mass_fraction = mass_fraction_from_molality(molality_val, molecular_weight);
+            let conductivity_cm = if temperature_val < TEMPERATURE_THRESHOLD {
+                // Low-T: Gilliam polynomial in molarity [mol/L]
+                let temperature_c = temperature_val - 273.15;
+                let density = laliberte_density_scalar(temperature_c, mass_fraction, c0, c1, c2, c3, c4);
+                let molarity = mass_fraction * density / molecular_weight; // mol/L
+                const A_LOW_TEMP: f64 = -2.041;
+                const B_LOW_TEMP: f64 = -0.0028;
+                const C_LOW_TEMP: f64 = 0.005332;
+                const D_LOW_TEMP: f64 = 207.2;
+                const E_LOW_TEMP: f64 = 0.001043;
+                const F_LOW_TEMP: f64 = -3e-7;
+                A_LOW_TEMP * molarity
+                    + B_LOW_TEMP * molarity * molarity
+                    + C_LOW_TEMP * molarity * temperature_val
+                    + D_LOW_TEMP * molarity / temperature_val
+                    + E_LOW_TEMP * molarity * molarity * molarity
+                    + F_LOW_TEMP * (temperature_val * molarity).powi(2)
             } else {
-                // High-T: Gilliam polynomial in mass-fraction percentage w%
-                let w_pct = ww * 100.0;
-                const A: f64 = 2.2204e-3;
-                const B: f64 = -1.3077e-3;
-                const C: f64 = 3.3647e-4;
-                const D: f64 = -10.7021;
-                const E: f64 = 7.0101e-6;
-                const F: f64 = -3.2033e-9;
-                A * w_pct
-                    + B * w_pct * w_pct
-                    + C * w_pct * ti
-                    + D * w_pct / ti
-                    + E * w_pct * w_pct * w_pct
-                    + F * (ti * w_pct).powi(2)
+                // High-T: Gilliam polynomial in mass-fraction percentage
+                let mass_fraction_pct = mass_fraction * 100.0;
+                const A_HIGH_TEMP: f64 = 2.2204e-3;
+                const B_HIGH_TEMP: f64 = -1.3077e-3;
+                const C_HIGH_TEMP: f64 = 3.3647e-4;
+                const D_HIGH_TEMP: f64 = -10.7021;
+                const E_HIGH_TEMP: f64 = 7.0101e-6;
+                const F_HIGH_TEMP: f64 = -3.2033e-9;
+                A_HIGH_TEMP * mass_fraction_pct
+                    + B_HIGH_TEMP * mass_fraction_pct * mass_fraction_pct
+                    + C_HIGH_TEMP * mass_fraction_pct * temperature_val
+                    + D_HIGH_TEMP * mass_fraction_pct / temperature_val
+                    + E_HIGH_TEMP * mass_fraction_pct * mass_fraction_pct * mass_fraction_pct
+                    + F_HIGH_TEMP * (temperature_val * mass_fraction_pct).powi(2)
             };
-            *r = sig_cm * 1e2; // S/cm → S/m
+            *conductivity_val = conductivity_cm * 1e2; // S/cm → S/m
         });
 
-    Ok(result.into_raw_vec_and_offset().0)
+    Ok(conductivity.into_raw_vec_and_offset().0)
 }
 
 // ─── molarity → molality inversion ───────────────────────────────────────────
@@ -730,63 +730,63 @@ fn koh_gilliam_eval(
 /// iterations — typically 40–60 for `tol = 1e-10`.
 ///
 /// # Arguments
-/// * `c`        – molarity values in mol/L
-/// * `t_k`      – temperature in K (scalar, shared across all elements)
-/// * `u_salt`   – molecular weight of the salt in g/mol
+/// * `molarity` – molarity values in mol/L
+/// * `temperature` – temperature in K (scalar, shared across all elements)
+/// * `molecular_weight` – molecular weight of the salt in g/mol
 /// * `c0`–`c4` – Laliberte density fit parameters
-/// * `tol`      – absolute tolerance on molality (default: 1e-10 mol/kg)
-/// * `max_iter` – maximum Brent iterations per element (default: 200)
+/// * `tolerance` – absolute tolerance on molality (default: 1e-10 mol/kg)
+/// * `maximum_iterations` – maximum Brent iterations per element (default: 200)
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn molarity_to_molality(
-    c: Vec<f64>,
-    t_k: f64,
-    u_salt: f64,
+    molarity: Vec<f64>,
+    temperature: f64,
+    molecular_weight: f64,
     c0: f64,
     c1: f64,
     c2: f64,
     c3: f64,
     c4: f64,
-    tol: f64,
-    max_iter: usize,
+    tolerance: f64,
+    maximum_iterations: usize,
 ) -> PyResult<Vec<f64>> {
-    let tc = t_k - 273.15;
-    let c_arr = Array1::from(c);
-    let n = c_arr.len();
-    let mut result = Array1::<f64>::zeros(n);
+    let temperature_c = temperature - 273.15;
+    let molarity_arr = Array1::from(molarity);
+    let n = molarity_arr.len();
+    let mut molality = Array1::<f64>::zeros(n);
 
-    for (r, &c_val) in result.iter_mut().zip(c_arr.iter()) {
-        if c_val <= 0.0 {
-            *r = 0.0;
+    for (molality_val, &molarity_val) in molality.iter_mut().zip(molarity_arr.iter()) {
+        if molarity_val <= 0.0 {
+            *molality_val = 0.0;
             continue;
         }
-        // Residual: M(m) - c_val, where M is the Laliberte molarity
-        let residual = |m: f64| -> f64 {
-            let ww = ww_from_molality(m, u_salt);
-            let rho = laliberte_rho_scalar(tc, ww, c0, c1, c2, c3, c4);
-            ww * rho / u_salt - c_val
+        // Residual: M(molality) - molarity_val, where M is the Laliberte molarity
+        let residual = |molality_guess: f64| -> f64 {
+            let mass_fraction = mass_fraction_from_molality(molality_guess, molecular_weight);
+            let density = laliberte_density_scalar(temperature_c, mass_fraction, c0, c1, c2, c3, c4);
+            mass_fraction * density / molecular_weight - molarity_val
         };
 
-        // Lower bracket: m → 0  ⟹  M → 0  ⟹  residual < 0
+        // Lower bracket: molality → 0  ⟹  molarity → 0  ⟹  residual < 0
         let lo = 1e-12_f64;
 
-        // Upper bracket: expand until M(m) > c_val
-        let mut hi = c_val.max(1.0) * 2.0;
+        // Upper bracket: expand until M(molality) > molarity_val
+        let mut hi = molarity_val.max(1.0) * 2.0;
         let mut n_expand = 0usize;
         while residual(hi) < 0.0 && n_expand < 64 {
             hi *= 2.0;
             n_expand += 1;
         }
 
-        *r = brent_root(residual, lo, hi, tol, max_iter).ok_or_else(|| {
+        *molality_val = brent_root(residual, lo, hi, tolerance, maximum_iterations).ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "molarity_to_molality: could not bracket root for \
-                 c = {c_val:.4e} mol/L at T = {t_k:.2} K"
+                 molarity = {molarity_val:.4e} mol/L at temperature = {temperature:.2} K"
             ))
         })?;
     }
 
-    Ok(result.into_raw_vec_and_offset().0)
+    Ok(molality.into_raw_vec_and_offset().0)
 }
 
 // ─── biased random-walk utilities ────────────────────────────────────────────
@@ -797,66 +797,66 @@ fn molarity_to_molality(
 /// τ = δ² e² N / (6 k T L³ Δσ)
 #[pyfunction]
 fn tau_calculator(
-    sig_exp: f64,
-    sig_md: f64,
-    t_k: f64,
-    l_box: f64,
-    n: f64,
+    experimental_conductivity: f64,
+    md_conductivity: f64,
+    temperature: f64,
+    box_length: f64,
+    particle_count: f64,
     hop_distance: f64,
 ) -> f64 {
-    (hop_distance.powi(2) * E_CHARGE.powi(2) * n)
-        / (6.0 * K_BOLTZMANN * t_k * l_box.powi(3) * (sig_exp - sig_md))
+    (hop_distance.powi(2) * E_CHARGE.powi(2) * particle_count)
+        / (6.0 * K_BOLTZMANN * temperature * box_length.powi(3) * (experimental_conductivity - md_conductivity))
 }
 
 /// Diffusion-coefficient adjustment D_hop = δ² / (6τ) in m²/s.
 #[pyfunction]
-fn diffusion_adjustment(tau: f64, delta_hop: f64) -> f64 {
-    delta_hop.powi(2) / (6.0 * tau)
+fn diffusion_adjustment(time_between_hops: f64, hop_distance: f64) -> f64 {
+    hop_distance.powi(2) / (6.0 * time_between_hops)
 }
 
 
 // ─── concentration conversions ────────────────────────────────────────────────
 
 /// Mass fraction (or %, if divided by 100 beforehand) → molality in mol/kg.
-/// `u_salt` is the molecular weight of the salt in g/mol.
+/// `molecular_weight` is the molecular weight of the salt in g/mol.
 #[pyfunction]
-fn mass_fraction_to_molality(w: Vec<f64>, u_salt: f64) -> Vec<f64> {
-    let u = u_salt / 1000.0; // g/mol → kg/mol
-    Array1::from(w)
-        .mapv(|wi| wi / ((1.0 - wi) * u))
+fn mass_fraction_to_molality(mass_fraction: Vec<f64>, molecular_weight: f64) -> Vec<f64> {
+    let molecular_weight_kg_per_mol = molecular_weight / 1000.0; // g/mol → kg/mol
+    Array1::from(mass_fraction)
+        .mapv(|mass_fraction_val| mass_fraction_val / ((1.0 - mass_fraction_val) * molecular_weight_kg_per_mol))
         .into_raw_vec_and_offset()
         .0
 }
 
 /// Molality (mol/kg) → mass fraction [0, 1].
-/// `u_salt` is the molecular weight of the salt in g/mol.
+/// `molecular_weight` is the molecular weight of the salt in g/mol.
 #[pyfunction]
-fn molality_to_mass_fraction(m: Vec<f64>, u_salt: f64) -> Vec<f64> {
-    let u = u_salt / 1000.0;
-    Array1::from(m)
-        .mapv(|mi| 1.0 / (1.0 + 1.0 / (mi * u)))
+fn molality_to_mass_fraction(molality: Vec<f64>, molecular_weight: f64) -> Vec<f64> {
+    let molecular_weight_kg_per_mol = molecular_weight / 1000.0;
+    Array1::from(molality)
+        .mapv(|molality_val| 1.0 / (1.0 + 1.0 / (molality_val * molecular_weight_kg_per_mol)))
         .into_raw_vec_and_offset()
         .0
 }
 
 /// Mole fraction of solute → molality (mol/kg solvent).
-/// `u_solvent` is the molecular weight of the solvent in g/mol.
+/// `molecular_weight` is the molecular weight of the solvent in g/mol.
 #[pyfunction]
-fn mol_fraction_to_molality(x: Vec<f64>, u_solvent: f64) -> Vec<f64> {
-    let u = u_solvent / 1000.0;
-    Array1::from(x)
-        .mapv(|xi| xi / (u * (1.0 - xi)))
+fn mole_fraction_to_molality(mole_fraction: Vec<f64>, molecular_weight: f64) -> Vec<f64> {
+    let molecular_weight_kg_per_mol = molecular_weight / 1000.0;
+    Array1::from(mole_fraction)
+        .mapv(|mole_fraction_val| mole_fraction_val / (molecular_weight_kg_per_mol * (1.0 - mole_fraction_val)))
         .into_raw_vec_and_offset()
         .0
 }
 
 /// Molality (mol/kg) → mole fraction of solute.
-/// `u_solvent` is the molecular weight of the solvent in g/mol.
+/// `molecular_weight` is the molecular weight of the solvent in g/mol.
 #[pyfunction]
-fn molality_to_mol_fraction(m: Vec<f64>, u_solvent: f64) -> Vec<f64> {
-    let u = u_solvent / 1000.0;
-    Array1::from(m)
-        .mapv(|mi| 1.0 / (1.0 + 1.0 / (mi * u)))
+fn molality_to_mole_fraction(molality: Vec<f64>, molecular_weight: f64) -> Vec<f64> {
+    let molecular_weight_kg_per_mol = molecular_weight / 1000.0;
+    Array1::from(molality)
+        .mapv(|molality_val| 1.0 / (1.0 + 1.0 / (molality_val * molecular_weight_kg_per_mol)))
         .into_raw_vec_and_offset()
         .0
 }
@@ -878,8 +878,8 @@ fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(laliberte_viscosity, m)?)?;
     m.add_function(wrap_pyfunction!(mass_fraction_to_molality, m)?)?;
     m.add_function(wrap_pyfunction!(molality_to_mass_fraction, m)?)?;
-    m.add_function(wrap_pyfunction!(mol_fraction_to_molality, m)?)?;
-    m.add_function(wrap_pyfunction!(molality_to_mol_fraction, m)?)?;
+    m.add_function(wrap_pyfunction!(mole_fraction_to_molality, m)?)?;
+    m.add_function(wrap_pyfunction!(molality_to_mole_fraction, m)?)?;
     m.add_function(wrap_pyfunction!(dewane_eval, m)?)?;
     m.add_function(wrap_pyfunction!(koh_gilliam_eval, m)?)?;
     m.add_function(wrap_pyfunction!(molarity_to_molality, m)?)?;
