@@ -17,7 +17,7 @@
 !*.py
 !*.sh
 !*.ipynb
-#!*.lammps
+!*.lammps
 #!*.log
 !*.lammpstrj
 !*.lmp
