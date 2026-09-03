@@ -21,7 +21,6 @@ narwhals==2.24.0
 nbformat==5.11.1
 nest-asyncio2==1.7.2
 numpy==2.5.1
--e git+https://github.com/JelleLagerweij/octp-pp.git@8fac6804e30468a75a63f4ed6b72b617f6a24b44#egg=octp_pp
 openpyxl==3.1.5
 packaging==26.2
 pandas==3.0.5
