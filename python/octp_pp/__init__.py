@@ -8,16 +8,16 @@ import numpy as np
 import pandas as pd
 import scipy.constants as co
 import scipy.integrate as inter
+from scipy.interpolate import Akima1DInterpolator
 import uncertainties as unc
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 import warnings
 
 from . import _octp_pp as _core  # type: ignore[import-untyped]
-from .helpers import export_constants, load_constants
+
 
 # ─── colour helpers (matches matplotlib tab10) ───────────────────────────────
-
 _TAB10 = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
     "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
@@ -99,7 +99,9 @@ class PP_OCTP:
         self,
         volume: str | Path | None = "volume.dat",
         density: str | Path | None = "density.dat",
-        thermo_prop: str | Path | None = "nvt_prod.dat",
+        thermo_prop_npt: str | Path | None = "npt_prod.dat",
+        thermo_prop_nvt: str | Path | None = "nvt_prod.dat",
+        thermo_prop_nve: str | Path | None = "nve_prod.dat",
         diff_self: str | Path | None = "selfdiffusivity.dat",
         diff_onsager: str | Path | None = "onsagercoefficient.dat",
         viscosity: str | Path | None = "viscosity.dat",
@@ -111,7 +113,9 @@ class PP_OCTP:
         """Set (or reset to default) the output-file names used by each method."""
         self.f_V = Path(volume if volume is not None else "volume.dat")
         self.f_density = Path(density if density is not None else "density.dat")
-        self.f_thermo_prop = Path(thermo_prop if thermo_prop is not None else "nvt_prod.dat")
+        self.f_thermo_prop_npt = Path(thermo_prop_npt if thermo_prop_npt is not None else "npt_prod.dat")
+        self.f_thermo_prop_nvt = Path(thermo_prop_nvt if thermo_prop_nvt is not None else "nvt_prod.dat")
+        self.f_thermo_prop_nve = Path(thermo_prop_nve if thermo_prop_nve is not None else "nve_prod.dat")
         self.f_Ds = Path(diff_self if diff_self is not None else "selfdiffusivity.dat")
         self.f_DO = Path(diff_onsager if diff_onsager is not None else "onsagercoefficient.dat")
         self.f_visc = Path(viscosity if viscosity is not None else "viscosity.dat")
@@ -150,7 +154,7 @@ class PP_OCTP:
         """Drop runs whose production phase is shorter than *minimum_duration_ns* ns."""
         successful_runs = []
         for i, run in enumerate(self.f_runs):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             time = np.array(data["TimeStep"]) * self.dt
             if time[-1] > minimum_duration_ns * 1e6:
                 successful_runs.append(run)
@@ -180,7 +184,7 @@ class PP_OCTP:
         # Temperature
         temperature = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             temperature_i = np.array(data["c_T"])
             temperature[i] = float(np.mean(temperature_i))
 
@@ -219,35 +223,142 @@ class PP_OCTP:
 
     # ── convenience wrapper kept for backward compatibility ───────────────────
 
-    def read_thermoprop(self, filename: str | Path, property: str) -> np.ndarray:
-        data = _core.parse_thermoprop(str(filename))
-        if property not in data:
-            raise KeyError(f"Property '{property}' not in '{filename}'")
-        return np.array(data[property])
+    def read_thermoprop(
+        self,
+        property: str,
+        ensemble: str = "nvt",
+        plotting: bool = False,
+        filter_time: float | None = None,
+    ) -> list[np.ndarray]:
+        """Read a property from thermo property files for ALL runs at once.
+        
+        Parameters
+        ----------
+        property : str
+            The property name to extract from the thermo files.
+        ensemble : str
+            The ensemble type: 'nve', 'nvt', or 'npt'. Default is 'nvt'.
+        plotting : bool
+            Whether to create a plot with data from all runs. Default is False.
+        filter_time : float or None
+            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            If None, no filtering is applied. Default is None.
+            
+        Returns
+        -------
+        list[np.ndarray]
+            List of numpy arrays, one for each run, containing the raw property data.
+            Filtering is only applied to plotted data, not to the returned arrays.
+            
+        Raises
+        ------
+        ValueError
+            If the ensemble is not one of 'nve', 'nvt', 'npt'.
+        FileNotFoundError
+            If any thermo property file does not exist.
+        KeyError
+            If the requested property is not in any of the files.
+        """
+        valid_ensembles = {"nve", "nvt", "npt"}
+        if ensemble not in valid_ensembles:
+            raise ValueError(f"Invalid ensemble '{ensemble}'. Expected one of: {', '.join(sorted(valid_ensembles))}.")
+        
+        # Get the filename for the specified ensemble
+        filename_attr = getattr(self, f"f_thermo_prop_{ensemble}")
+        
+        result = []
+        for i in range(len(self.f_file)):
+            filepath = self.f_file[i] / filename_attr
+            
+            # Check if file exists (valid version)
+            if not filepath.exists():
+                raise FileNotFoundError(f"Thermoprop file not found: {filepath}")
+            
+            # Read the property data
+            data = _core.parse_thermoprop(str(filepath))
+            if property not in data:
+                available = ", ".join(sorted(data))
+                raise KeyError(
+                    f"Property '{property}' not in '{filepath}'. "
+                    f"Available data: {available}"
+                )
+            
+            result.append(np.array(data[property]))
+            
+            # Plot if requested - apply filtering only to plotted data
+            if self.plotting or plotting:
+                time = np.array(data["TimeStep"]) * self.dt
+                plot_data = np.array(data[property])
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt  # fallback to dt if only one data point
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time > time_spacing:
+                        # Convert filter_time (fs) to number of data points
+                        span = filter_time / time_spacing
+                        plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
+                fig = self._get_fig(f"{property} {ensemble}")
+                fig.add_trace(go.Scatter(
+                    x=time, y=plot_data,
+                    name=self.f_runs[i],
+                    line=dict(color=_color(i)),
+                ))
+        
+        # Configure and show the plot
+        if self.plotting or plotting:
+            fig = self._get_fig(f"{property} {ensemble}")
+            fig.update_layout(
+                title=f"{property} ({ensemble})",
+                xaxis_title="time (fs)",
+                yaxis_title=property,
+            )
+            self._show(f"{property} {ensemble}")
+        
+        return result
 
     # ── optional scalar/time-series properties ────────────────────────────────
 
     def pressure(
         self,
         plotting: bool = False,
-        mov_ave: int | None = None,
+        filter_time: float | None = None,
     ) -> None:
-        """Compute average pressure (Pa) over the production run."""
+        """Compute average pressure (Pa) over the production run.
+        
+        Parameters
+        ----------
+        filter_time : float or None
+            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            If None, no filtering is applied. Default is None.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
         pressure_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             pressure_i = np.array(data["c_P"]) * co.atm
             pressure_list.append(float(np.mean(pressure_i)))
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
-                pressure_plot = (
-                    pd.DataFrame(pressure_i).ewm(span=mov_ave).mean().values.flatten()
-                    if mov_ave is not None else pressure_i
-                )
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time > time_spacing:
+                        span = filter_time / time_spacing
+                        pressure_plot = pd.DataFrame(pressure_i).ewm(span=span).mean().values.flatten()
+                    else:
+                        pressure_plot = pressure_i
+                else:
+                    pressure_plot = pressure_i
                 fig = self._get_fig("pressure")
                 fig.add_trace(go.Scatter(
                     x=time, y=pressure_plot * 1e-5,
@@ -271,26 +382,43 @@ class PP_OCTP:
     def tot_energy(
         self,
         plotting: bool = False,
-        mov_ave: int | None = None,
+        filter_time: float | None = None,
         unit_conversion: float = 4.184,
     ) -> None:
-        """Compute average total energy (kJ)."""
+        """Compute average total energy (kJ).
+        
+        Parameters
+        ----------
+        filter_time : float or None
+            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            If None, no filtering is applied. Default is None.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
         conversion_factor = unit_conversion
         total_energy_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             total_energy_i = np.array(data["v_TotEn"])
             total_energy_list.append(float(np.mean(total_energy_i)))
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
-                total_energy_plot = (
-                    pd.DataFrame(total_energy_i).ewm(span=mov_ave).mean().values.flatten() * conversion_factor
-                    if mov_ave is not None else total_energy_i * conversion_factor
-                )
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time > time_spacing:
+                        span = filter_time / time_spacing
+                        total_energy_plot = pd.DataFrame(total_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
+                    else:
+                        total_energy_plot = total_energy_i * conversion_factor
+                else:
+                    total_energy_plot = total_energy_i * conversion_factor
                 fig = self._get_fig("total energy")
                 fig.add_trace(go.Scatter(
                     x=time, y=total_energy_plot,
@@ -314,26 +442,43 @@ class PP_OCTP:
     def pot_energy(
         self,
         plotting: bool = False,
-        mov_ave: int | None = None,
+        filter_time: float | None = None,
         unit_conversion: float = 4.184,
     ) -> None:
-        """Compute average potential energy (kJ)."""
+        """Compute average potential energy (kJ).
+        
+        Parameters
+        ----------
+        filter_time : float or None
+            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            If None, no filtering is applied. Default is None.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
         conversion_factor = unit_conversion
         potential_energy_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop))
+            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             potential_energy_i = np.array(data["v_PotEn"])
             potential_energy_list.append(float(np.mean(potential_energy_i) * conversion_factor))
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
-                potential_energy_plot = (
-                    pd.DataFrame(potential_energy_i).ewm(span=mov_ave).mean().values.flatten() * conversion_factor
-                    if mov_ave is not None else potential_energy_i * conversion_factor
-                )
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time > time_spacing:
+                        span = filter_time / time_spacing
+                        potential_energy_plot = pd.DataFrame(potential_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
+                    else:
+                        potential_energy_plot = potential_energy_i * conversion_factor
+                else:
+                    potential_energy_plot = potential_energy_i * conversion_factor
                 fig = self._get_fig("potential energy")
                 fig.add_trace(go.Scatter(
                     x=time, y=potential_energy_plot,
@@ -405,10 +550,28 @@ class PP_OCTP:
         self,
         solvent: str = "wat",
         plotting: bool = False,
-        mov_ave: int | None = None,
         neighbor_count: int = 3,
+        interpolate_spline: int | None = None,
+        min_value: float = 1e-6,
     ) -> None:
-        """Compute the coordination number for each group around *solvent*."""
+        """Compute the coordination number for each group around *solvent*.
+        
+        Parameters
+        ----------
+        solvent : str
+            Solvent group name. Default is "wat".
+        plotting : bool
+            Whether to create plots. Default is False.
+        neighbor_count : int
+            Number of neighbors to consider for local maximum finding. Default is 3.
+        interpolate_spline : int or None
+            Number of subdivisions per original interval for Akima1DInterpolator.
+            If None, 0, or 1: no interpolation is applied.
+            If > 1: interpolate onto a denser grid with that many subdivisions.
+            Default is None.
+        min_value : float
+            Minimum value threshold for interpolation handling. Default is 1e-6.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -449,10 +612,31 @@ class PP_OCTP:
                 else:
                     raise KeyError(f"RDF column not found for {group}-{solvent}")
 
-                number_density = self.N_per_group[self.groups.index(solvent)] / (self.volume[k] * 1e30)
+                # Interpolate RDF onto denser grid if requested
+                if interpolate_spline is not None and interpolate_spline > 1 and len(radius) > 1:
+                    # Create new dense radius grid
+                    n_new = (len(radius) - 1) * interpolate_spline + 1
+                    radius_new = np.linspace(radius[0], radius[-1], n_new)
+                    
+                    # Use Akima1DInterpolator for smooth interpolation
+                    akima = Akima1DInterpolator(radius, radial_distribution)
+                    radial_distribution_new = akima(radius_new)
+                    
+                    # Handle edge case: force values below first positive point to zero
+                    positive_idx = np.flatnonzero(radial_distribution > min_value)
+                    if positive_idx.size > 0:
+                        first_positive_x = radius[positive_idx[0]]
+                        # Linear interpolation for points before first positive
+                        below_mask = radius_new < first_positive_x
+                        if np.any(below_mask):
+                            y_lin = np.interp(radius_new[below_mask], radius, radial_distribution)
+                            radial_distribution_new[below_mask] = y_lin
+                    
+                    # Use interpolated data for further analysis
+                    radius = radius_new
+                    radial_distribution = radial_distribution_new
 
-                if mov_ave is not None:
-                    radial_distribution = pd.DataFrame(radial_distribution).ewm(span=mov_ave).mean().values.flatten()
+                number_density = self.N_per_group[self.groups.index(solvent)] / (self.volume[k] * 1e30)
 
                 coordination_run = 4.0 * np.pi * number_density * inter.cumulative_simpson(
                     radius ** 2 * radial_distribution, x=radius
@@ -474,7 +658,7 @@ class PP_OCTP:
                         secondary_y=False,
                     )
                     fig.add_trace(
-                        go.Scatter(x=radius[:-1], y=coordination_run, name=self.f_runs[k],
+                        go.Scatter(x=radius, y=coordination_run, name=self.f_runs[k],
                                    showlegend=False, line=dict(color=_color(k))),
                         secondary_y=True,
                     )
@@ -502,17 +686,24 @@ class PP_OCTP:
                 )
                 fig.update_xaxes(range=[2, 8])
                 fig.update_yaxes(range=[0, None], secondary_y=False)
-                fig.update_yaxes(range=[0, None], secondary_y=True)
+                fig.update_yaxes(range=[0, round(2.5*value_rep[0])], secondary_y=True)
                 self._show(figure_name)
 
     def bond_angles(
         self,
-        start: float = 0.0,
-        stop: float = 180.0,
+        start: float | None = None,
+        stop: float | None = None,
         plotting: bool = False,
-        mov_ave: int | None = None,
+        smoothing_width: float | None = None,
     ) -> None:
-        """Plot and store bond-angle distributions."""
+        """Plot and store bond-angle distributions.
+        
+        Parameters
+        ----------
+        smoothing_width : float or None
+            Smoothing width for angle distribution in degrees.
+            If None, no smoothing is applied. Default is None.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -521,8 +712,17 @@ class PP_OCTP:
             angle = np.array(data["Coord"])
             prob = np.array(data["Count/Total"])
 
-            if mov_ave is not None:
-                prob = pd.DataFrame(prob).ewm(span=mov_ave).mean().values.flatten()
+            if smoothing_width is not None:
+                # Calculate angle spacing between data points (in degrees)
+                if len(angle) > 1:
+                    angle_spacing = angle[1] - angle[0]
+                else:
+                    angle_spacing = 1.0  # fallback to 1 degree if only one data point
+                # Only filter if smoothing_width is larger than the angle spacing
+                if smoothing_width > angle_spacing:
+                    # Convert smoothing_width (degrees) to number of data points
+                    span = smoothing_width / angle_spacing
+                    prob = pd.DataFrame(prob).ewm(span=span).mean().values.flatten()
 
             if self.plotting or plotting:
                 fig = self._get_fig("bond angles")
