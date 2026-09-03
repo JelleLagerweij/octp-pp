@@ -59,9 +59,13 @@ mixture.viscosity()
 mixture.self_diffusivity(YH_correction=True)
 mixture.onsager_coeff()
 
+# Structural properties with new features
+mixture.coord_number(solvent="wat", interpolate_spline=3)  # RDF with interpolation
+mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
+
 # Conductivity
-octp.cond_NE(mixture,  ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1])
-octp.cond_Ons(mixture, ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1])
+mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
+mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
 
 # BRW correction (requires experimental Excel file)
 octp.biassed_random_walk(mixture, "Experiments_total.xlsx")
@@ -110,9 +114,9 @@ print(hf.DELTA_HOP)
 |---|---|
 | `filenames(**kwargs)` | Set LAMMPS output file names |
 | `changefit(margin, Minc, Mmax, er_max)` | Tune MSD log-log fitting |
-| `check_succesfull(T_min)` | Drop runs shorter than T_min ns |
+| `check_successful(T_min)` | Drop runs shorter than T_min ns |
 | `mandatory_properties()` | Volume, box size, temperature, particle counts |
-| `pressure(plotting, mov_ave)` | Pressure (Pa) |
+| `pressure(plotting, filter_time)` | Pressure (Pa) with time-based filtering |
 | `density()` | Density (kg/m³) from NPT run |
 | `molarity(group)` | Molarity (mol/L) |
 | `molality(group, solvent, MW_solvent)` | Molality (mol/kg) |
@@ -120,18 +124,54 @@ print(hf.DELTA_HOP)
 | `thermal_conductivity(plotting)` | Thermal conductivity (W/m/K) |
 | `self_diffusivity(YH_correction, ...)` | Self-diffusion coefficients (m²/s) |
 | `onsager_coeff(box_size_check, ...)` | Onsager cross-coefficients (m²/s) |
-| `coord_number(solvent, ...)` | Coordination number from RDF |
-| `bond_angles(start, stop, ...)` | Bond-angle distribution |
+| `coord_number(solvent, interpolate_spline, ...)` | Coordination number from RDF with interpolation |
+| `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
+| `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties with time-based filtering |
+| `electrical_conductivity(ion_names, ion_charges, method, ...)` | Electrical conductivity (S/m) with Nernst-Einstein or direct methods |
 | `store(location, name, for_excel)` | Save `results` DataFrame to CSV / Excel |
 
 All optional methods call `mandatory_properties()` automatically if it has not yet been run.
+
+### Time-based Filtering
+
+Several methods support `filter_time` parameter for exponential weighted moving average filtering of time-series data. The filter window is specified in **femtoseconds (fs)** and is automatically converted to the appropriate number of data points based on the actual time spacing in the data:
+
+```python
+# Apply 500 fs moving average filter to pressure data
+mixture.pressure(filter_time=500)
+
+# Filter thermodynamic property data
+mixture.read_thermoprop('v_TotEn', 'nvt', filter_time=5000)
+
+# Filter energy data
+mixture.tot_energy(filter_time=1000)
+mixture.pot_energy(filter_time=1000)
+```
+
+Filtering is applied only to plotted data, not to the computed averages stored in `results`.
+
+### RDF Interpolation
+
+The `coord_number` method supports Akima1DInterpolator-based interpolation for smoother RDF analysis:
+
+```python
+# No interpolation (default)
+mixture.coord_number(solvent="wat")
+
+# Interpolate with 3 subdivisions per interval (4x denser grid)
+mixture.coord_number(solvent="wat", interpolate_spline=3)
+
+# High-density interpolation (50x denser grid)
+mixture.coord_number(solvent="wat", interpolate_spline=50)
+```
+
+- `interpolate_spline=None`, `0`, or `1`: No interpolation
+- `interpolate_spline>1`: Interpolate with that many subdivisions per original interval
 
 ### Module-level functions
 
 | Function | Description |
 |---|---|
-| `cond_NE(mixture, ion_names, ion_charges)` | Nernst–Einstein conductivity (S/m) |
-| `cond_Ons(mixture, ion_names, ion_charges)` | Onsager conductivity (S/m) |
 | `biassed_random_walk(mixture, exp_file)` | BRW correction; writes back to `mixture.results` |
 | `read(datafile, export)` | Read OCTP MSD file → DataFrame |
 | `local_maximum_finder(data, start, n)` | First local maximum in g(r) |
