@@ -563,7 +563,10 @@ class PP_OCTP:
         plotting : bool
             Whether to create plots. Default is False.
         neighbor_count : int
-            Number of neighbors to consider for local maximum finding. Default is 3.
+            Number of neighbors to consider for local maximum finding. A point is
+            only considered a local maximum if all neighbor_count points next to it
+            are decreasing in both directions. Check and scale appropriately with 
+            interpolation spline. Default is 3.
         interpolate_spline : int or None
             Number of subdivisions per original interval for Akima1DInterpolator.
             If None, 0, or 1: no interpolation is applied.
@@ -650,6 +653,7 @@ class PP_OCTP:
                 coordination_position[k] = radius[imin]
                 coordination_value[k] = coordination_run[imin]
 
+
                 if self.plotting or plotting:
                     fig = self.figures[figure_name]
                     fig.add_trace(
@@ -665,7 +669,6 @@ class PP_OCTP:
 
             position_rep = self.repacking_results(coordination_position)
             value_rep = self.repacking_results(coordination_value)
-
             self.results[f"Coord Number location {group}-{solvent} in m"] = [
                 position_rep[0] * 1e-10, position_rep[1] * 1e-10, len(self.f_file)
             ]
