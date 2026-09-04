@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "octp-pp"
-version = "0.2.3"
+version = "0.2.4"
 requires-python = ">=3.9"
 description = "Post-processing toolkit for OCTP LAMMPS molecular-dynamics output"
 readme = "README.md"
@@ -40,6 +40,9 @@ dependencies = [
     "openpyxl>=3.0",
     "h5py>=3.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
 
 [project.urls]
 Repository = "https://github.com/JelleLagerweij/octp-pp"
