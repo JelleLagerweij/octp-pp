@@ -28,7 +28,7 @@ jobs:
         run: pip install .
       
       - name: Run Python function tests
-        run: pip install pytest && python -m pytest octp_pp/ -v --tb=short
+        run: pip install pytest && python -m pytest --pyargs octp_pp octp_pp.helpers -v --tb=short
       
       - name: Run system tests
         run: |
