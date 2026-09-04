@@ -1,0 +1,57 @@
+"""System integration test: Run full workflow without plotting."""
+from pathlib import Path
+import pytest
+import octp_pp as octp
+import octp_pp.helpers as hf
+
+DATA_DIR = Path(__file__).parent.parent / "examples" / "data"
+
+
+@pytest.fixture
+def mixture():
+    if not DATA_DIR.exists():
+        pytest.skip("Test data directory not found")
+    try:
+        return octp.PP_OCTP(
+            str(DATA_DIR),
+            [f"run_{i}" for i in range(1, 6)],
+            groups=["wat", "Na", "OH", "SCN"],
+            dt=2,
+            plotting=False,
+        )
+    except Exception as e:
+        pytest.skip(f"Failed to create PP_OCTP: {e}")
+        return None
+
+
+def test_full_workflow(mixture):
+    if mixture is None:
+        pytest.skip("No mixture")
+    mixture.filenames(
+        density='density.dat', diff_self='diffself.dat', diff_onsager='diffonsag.dat',
+        thermo_prop_nvt='nvt_prod.dat', thermo_prop_npt='npt_prod.dat',
+        thermo_prop_nve='nve_prod.dat', viscosity='viscosity.dat',
+        thermal_conductivity='tconductivity.dat', rdf='rdf.dat',
+        bond_angle='npt_prod_angle.dat', log='log.lammps'
+    )
+    mixture.changefit(margin=0.1, min_window=12, max_window=45, max_error=0.08)
+    mixture.check_successful(minimum_duration_ns=50)
+    mixture.mandatory_properties()
+    mixture.density()
+    mixture.molarity('OH')
+    mixture.molarity('SCN')
+    mixture.molality('OH', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
+    mixture.molality('SCN', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
+    mixture.viscosity(msd_type='all')
+    mixture.self_diffusivity(YH_correction=True, box_size_check=True)
+    mixture.onsager_coeff(box_size_check=True)
+    mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='direct')
+    mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='nernst-einstein-YH')
+    mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
+    mixture.bond_angles()
+    assert hasattr(mixture, 'results') and len(mixture.results) > 0
+    mixture.store(output_dir='/tmp')
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

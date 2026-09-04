@@ -520,3 +520,60 @@ def _to_list(x: float | int | np.ndarray) -> list[float]:
     if isinstance(x, (int, float, np.floating, np.integer)):
         return [float(x)]  # type: ignore[misc]
     return np.asarray(x, dtype=float).tolist()
+
+
+# ─── Tests ─────────────────────────────────────────────────────────────────────
+
+import pytest
+
+
+def test_load_constants():
+    """Test that constants load correctly from bundled JSONL."""
+    load_constants()
+    assert "NA" in MOLECULAR_WEIGHTS
+    assert "SCN" in MOLECULAR_WEIGHTS
+    assert "WAT" in MOLECULAR_WEIGHTS
+    assert DELTA_HOP > 0
+
+
+def test_export_constants():
+    """Test that constants can be exported to a file."""
+    import tempfile
+    import os
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = export_constants(dest=tmpdir)
+        assert os.path.exists(path)
+        assert path.name == "constants.jsonl"
+
+
+def test_mass_fraction_to_molality_scalar():
+    """Test mass fraction to molality conversion with scalar input."""
+    result = mass_fraction_to_molality(0.1, "NA")
+    assert isinstance(result, (float, np.ndarray))
+    assert result > 0
+
+
+def test_molality_to_mass_fraction_scalar():
+    """Test molality to mass fraction conversion with scalar input."""
+    result = molality_to_mass_fraction(1.0, "NA")
+    assert 0 < result < 1
+
+
+def test_conversion_roundtrip_mass_fraction():
+    """Test that mass_fraction <-> molality conversions are consistent."""
+    mf = 0.05
+    mol = mass_fraction_to_molality(mf, "NA")
+    mf_back = molality_to_mass_fraction(mol, "NA")
+    assert abs(mf - mf_back) < 1e-10
+
+
+def test_conversion_roundtrip_mole_fraction():
+    """Test that mole_fraction <-> molality conversions are consistent."""
+    x = 0.1
+    mol = mole_fraction_to_molality(x, "WAT")
+    x_back = molality_to_mole_fraction(mol, "WAT")
+    assert abs(x - x_back) < 1e-10
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

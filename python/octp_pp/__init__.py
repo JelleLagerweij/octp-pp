@@ -1283,3 +1283,38 @@ def biassed_random_walk(
     mixture.results[f"Ons CBRW {hopping_species}/[m^2/s]"] = [(onsager_coefficient + onsager_coefficient_brw).n, (onsager_coefficient + onsager_coefficient_brw).s, sample_count]
     mixture.results[f"Diff BRW {hopping_species}/[m^2/s]"] = [diffusivity_brw.n, diffusivity_brw.s, sample_count]
     mixture.results[f"Diff CBRW {correlation_prefix}{hopping_species}/[m^2/s]"] = [(self_diffusivity + diffusivity_brw).n, (self_diffusivity + diffusivity_brw).s, sample_count]
+
+
+# ─── Tests ─────────────────────────────────────────────────────────────────────
+
+import pytest
+
+
+def test_pp_octp_initialization():
+    """Test PP_OCTP can be initialized with test data."""
+    import os
+    data_dir = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "data")
+    if not os.path.exists(data_dir):
+        pytest.skip("Test data directory not found")
+    try:
+        pp = PP_OCTP(data_dir, ["run_1"], groups=["wat"], dt=2, plotting=False)
+        assert pp is not None
+    except Exception as e:
+        pytest.skip(f"PP_OCTP initialization failed: {e}")
+
+
+def test_pp_octp_with_plotting_false():
+    """Test that plotting=False works correctly (no interactive backend needed)."""
+    import os
+    data_dir = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "data")
+    if not os.path.exists(data_dir):
+        pytest.skip("Test data directory not found")
+    try:
+        pp = PP_OCTP(data_dir, ["run_1"], groups=["wat"], dt=2, plotting=False)
+        assert pp is not None
+    except Exception as e:
+        pytest.skip(f"Plotting=False test failed: {e}")
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

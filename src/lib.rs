@@ -887,3 +887,238 @@ fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diffusion_adjustment, m)?)?;
     Ok(())
 }
+
+// ─── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_abs_diff_eq;
+
+    // --- Helper function tests ---
+
+    #[test]
+    fn test_linreg_perfect_line() {
+        let x = vec![0.0, 1.0, 2.0, 3.0];
+        let y = vec![0.0, 2.0, 4.0, 6.0];
+        let (slope, intercept) = linreg(&x, &y);
+        assert_abs_diff_eq!(slope, 2.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(intercept, 0.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_linreg_vertical() {
+        let x = vec![1.0, 1.0, 1.0];
+        let y = vec![1.0, 2.0, 3.0];
+        let (slope, intercept) = linreg(&x, &y);
+        assert!(slope.is_nan());
+        assert!(intercept.is_nan());
+    }
+
+    #[test]
+    fn test_clean_line() {
+        assert_eq!(clean_line("  # comment"), "comment");
+        assert_eq!(clean_line("\t  data"), "data");
+        assert_eq!(clean_line("#no_space"), "no_space");
+    }
+
+    // --- Physical constant tests ---
+
+    #[test]
+    fn test_physical_constants() {
+        assert_abs_diff_eq!(E_CHARGE, 1.602176634e-19, epsilon = 1e-30);
+        assert_abs_diff_eq!(K_BOLTZMANN, 1.380649e-23, epsilon = 1e-30);
+    }
+
+    // --- Conversion function tests ---
+
+    #[test]
+    fn test_mass_fraction_from_molality() {
+        let molality = 1.0;
+        let molecular_weight = 40.0;
+        let result = mass_fraction_from_molality(molality, molecular_weight);
+        let expected = (molality * molecular_weight) / (molality * molecular_weight + 1000.0);
+        assert_abs_diff_eq!(result, expected, epsilon = 1e-14);
+    }
+
+    #[test]
+    fn test_mass_fraction_to_molality_vec() {
+        let mass_fraction = vec![0.0, 0.1, 0.5];
+        let molecular_weight = 40.0;
+        let result = mass_fraction_to_molality(mass_fraction.clone(), molecular_weight);
+        assert_eq!(result.len(), mass_fraction.len());
+        assert_abs_diff_eq!(result[0], 0.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_molality_to_mass_fraction_vec() {
+        let molality = vec![0.0, 1.0, 10.0];
+        let molecular_weight = 40.0;
+        let result = molality_to_mass_fraction(molality.clone(), molecular_weight);
+        assert_eq!(result.len(), molality.len());
+        assert_abs_diff_eq!(result[0], 0.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_conversion_roundtrip() {
+        let molality = vec![0.1, 1.0, 5.0];
+        let molecular_weight = 40.0;
+        let mf = molality_to_mass_fraction(molality.clone(), molecular_weight);
+        let back = mass_fraction_to_molality(mf, molecular_weight);
+        for (a, b) in molality.iter().zip(back.iter()) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-12);
+        }
+    }
+
+    // --- Water density tests ---
+
+    #[test]
+    fn test_kell_water_density() {
+        let result = kell_water_density(20.0);
+        assert_abs_diff_eq!(result, 998.23, epsilon = 0.5);
+        let result_4c = kell_water_density(4.0);
+        assert!(result_4c > 999.9);
+        assert!(result_4c < 1000.1);
+    }
+
+    // --- Laliberte density scalar tests ---
+
+    #[test]
+    fn test_laliberte_density_scalar_basic() {
+        let temp_c = 20.0;
+        let mass_fraction = 0.0;
+        let result = laliberte_density_scalar(temp_c, mass_fraction, 1.0, 1.0, 0.0, 0.0, 0.0);
+        let water_density = kell_water_density(temp_c);
+        assert_abs_diff_eq!(result, water_density, epsilon = 1.0);
+    }
+
+    #[test]
+    fn test_laliberte_density_scalar_full_salt() {
+        let temp_c = 20.0;
+        let mass_fraction = 1.0;
+        let result = laliberte_density_scalar(temp_c, mass_fraction, 1.0, 0.5, 0.1, 0.0, 273.0);
+        assert!(result > 0.0);
+    }
+
+    // --- Dewane polynomial tests ---
+
+    #[test]
+    fn test_dewane_poly_constant() {
+        let p = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let molarity = 0.5;
+        let result = dewane_poly(&p, molarity);
+        assert_abs_diff_eq!(result, 1.0, epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_dewane_poly_linear() {
+        let p = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let molarity = 2.0;
+        let result = dewane_poly(&p, molarity);
+        assert_abs_diff_eq!(result, -2.0f64.sqrt(), epsilon = 1e-10);
+    }
+
+    // --- Brent root finder tests ---
+
+    #[test]
+    fn test_brent_root_linear() {
+        let f = |x: f64| x - 2.0;
+        let result = brent_root(f, 0.0, 4.0, 1e-10, 100);
+        assert!(result.is_some());
+        assert_abs_diff_eq!(result.unwrap(), 2.0, epsilon = 1e-8);
+    }
+
+    #[test]
+    fn test_brent_root_quadratic() {
+        let f = |x: f64| x * x - 4.0;
+        let result = brent_root(f, 0.0, 3.0, 1e-10, 100);
+        assert!(result.is_some());
+        let root = result.unwrap();
+        assert!(root > 1.9 && root < 2.1);
+    }
+
+    #[test]
+    fn test_brent_root_no_bracket() {
+        let f = |x: f64| x * x + 1.0;
+        let result = brent_root(f, 0.0, 1.0, 1e-10, 100);
+        assert!(result.is_none());
+    }
+
+    // --- Repacking results tests ---
+
+    #[test]
+    fn test_repacking_results_empty() {
+        let data: Vec<f64> = vec![];
+        let (mean, std, count) = repacking_results(data);
+        assert!(mean.is_nan());
+        assert!(std.is_nan());
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_repacking_results_single() {
+        let data = vec![42.0];
+        let (mean, std, count) = repacking_results(data);
+        assert_abs_diff_eq!(mean, 42.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(std, 0.0, epsilon = 1e-10);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_repacking_results_multiple() {
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let (mean, std, count) = repacking_results(data);
+        assert_abs_diff_eq!(mean, 3.0, epsilon = 1e-10);
+        assert_eq!(count, 5);
+        assert_abs_diff_eq!(std, (10f64/5.0f64).sqrt(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn test_repacking_results_with_nan() {
+        let data = vec![1.0, 2.0, f64::NAN, 4.0, 5.0];
+        let (mean, std, count) = repacking_results(data);
+        assert_abs_diff_eq!(mean, 3.0, epsilon = 1e-10);
+        assert_abs_diff_eq!(std, (10f64/4.0f64).sqrt(), epsilon = 1e-10);
+        assert_eq!(count, 4);
+    }
+
+    // --- Tau calculator and diffusion adjustment tests ---
+
+    #[test]
+    fn test_tau_calculator() {
+        let result = tau_calculator(1.0, 0.5, 300.0, 10.0, 1000.0, 2.5e-10);
+        assert!(result > 0.0);
+    }
+
+    #[test]
+    fn test_diffusion_adjustment() {
+        let tau = 1e-9;
+        let delta = 2.5e-10;
+        let result = diffusion_adjustment(tau, delta);
+        let expected = delta.powi(2) / (6.0 * tau);
+        assert_abs_diff_eq!(result, expected, epsilon = 1e-30);
+    }
+
+    // --- Local maximum finder tests ---
+
+    #[test]
+    fn test_local_maximum_finder_simple() {
+        let data = vec![1.0, 2.0, 5.0, 3.0, 1.0];
+        let result = local_maximum_finder(data, 0, 1);
+        assert_eq!(result, 2);
+    }
+
+    #[test]
+    fn test_local_maximum_finder_no_peak() {
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let result = local_maximum_finder(data, 0, 1);
+        assert_eq!(result, 1 + 0);
+    }
+
+    #[test]
+    fn test_local_maximum_finder_plateau() {
+        let data = vec![1.0, 5.0, 5.0, 5.0, 1.0];
+        let result = local_maximum_finder(data, 0, 1);
+        assert_eq!(result, 1 + 0);
+    }
+}
