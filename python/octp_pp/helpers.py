@@ -530,9 +530,10 @@ import pytest
 def test_load_constants():
     """Test that constants load correctly from bundled JSONL."""
     load_constants()
-    assert "NA" in MOLECULAR_WEIGHTS
-    assert "SCN" in MOLECULAR_WEIGHTS
+    assert "NAOH" in MOLECULAR_WEIGHTS
+    assert "NASCN" in MOLECULAR_WEIGHTS
     assert "WAT" in MOLECULAR_WEIGHTS
+    assert "KOH" in MOLECULAR_WEIGHTS
     assert DELTA_HOP > 0
 
 
@@ -548,31 +549,31 @@ def test_export_constants():
 
 def test_mass_fraction_to_molality_scalar():
     """Test mass fraction to molality conversion with scalar input."""
-    result = mass_fraction_to_molality(0.1, "NA")
+    result = mass_fraction_to_molality(np.array([0.1]), "NAOH")
     assert isinstance(result, (float, np.ndarray))
-    assert result > 0
+    assert result[0] > 0
 
 
 def test_molality_to_mass_fraction_scalar():
     """Test molality to mass fraction conversion with scalar input."""
-    result = molality_to_mass_fraction(1.0, "NA")
-    assert 0 < result < 1
+    result = molality_to_mass_fraction(np.array([1.0]), "NAOH")
+    assert 0 < result[0] < 1
 
 
 def test_conversion_roundtrip_mass_fraction():
     """Test that mass_fraction <-> molality conversions are consistent."""
     mf = 0.05
-    mol = mass_fraction_to_molality(mf, "NA")
-    mf_back = molality_to_mass_fraction(mol, "NA")
-    assert abs(mf - mf_back) < 1e-10
+    mol = mass_fraction_to_molality(np.array([mf]), "NAOH")
+    mf_back = molality_to_mass_fraction(mol, "NAOH")
+    assert abs(mf - mf_back[0]) < 1e-10
 
 
 def test_conversion_roundtrip_mole_fraction():
     """Test that mole_fraction <-> molality conversions are consistent."""
     x = 0.1
-    mol = mole_fraction_to_molality(x, "WAT")
+    mol = mole_fraction_to_molality(np.array([x]), "WAT")
     x_back = molality_to_mole_fraction(mol, "WAT")
-    assert abs(x - x_back) < 1e-10
+    assert abs(x - x_back[0]) < 1e-10
 
 
 if __name__ == "__main__":

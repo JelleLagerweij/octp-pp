@@ -50,7 +50,7 @@ def test_full_workflow(mixture):
     mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
     mixture.bond_angles()
     assert hasattr(mixture, 'results') and len(mixture.results) > 0
-    mixture.store(output_dir='/tmp')
+    mixture.store(location='/tmp')
 
 
 if __name__ == "__main__":

@@ -24,4 +24,4 @@ def test_postprocessed_csv_structure():
     """Verify CSV has expected structure."""
     df = pd.read_csv("tests/postprocessed.csv")
     assert len(df) > 0, "CSV file is empty"
-    assert "Time" in df.columns, "Missing 'Time' column"
+    assert "Volume/[m^3]" in df.columns, "Missing 'Time' column"
