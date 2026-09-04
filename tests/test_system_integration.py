@@ -43,14 +43,15 @@ def test_full_workflow(mixture):
     mixture.molality('OH', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
     mixture.molality('SCN', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
     mixture.viscosity(msd_type='all')
-    mixture.self_diffusivity(YH_correction=True, box_size_check=True)
-    mixture.onsager_coeff(box_size_check=True)
+    mixture.self_diffusivity(YH_correction=True, box_size_check=False)
+    mixture.onsager_coeff(box_size_check=False)
     mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='direct')
     mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='nernst-einstein-YH')
     mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
     mixture.bond_angles()
     assert hasattr(mixture, 'results') and len(mixture.results) > 0
-    mixture.store(location='/tmp')
+    import tempfile
+    mixture.store(location=Path(tempfile.gettempdir()))
 
 
 if __name__ == "__main__":

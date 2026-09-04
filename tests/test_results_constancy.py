@@ -1,22 +1,21 @@
 """System test: Verify postprocessed results file remains constant."""
-import hashlib
+import pathlib
 import pandas as pd
-
-# Expected SHA256 hash of the known-good postprocessed.csv
-EXPECTED_HASH = "70d56a02e6ef838b8528195627de495d1bae7daae3991baaff0f3644ee31251d"
 
 
 def test_postprocessed_csv_unchanged():
-    """Verify the postprocessed CSV file has not been modified."""
-    with open("tests/postprocessed.csv", "rb") as f:
-        content = f.read()
+    """Verify tests/postprocessed.csv matches the reference in examples/data."""
+    test_file = pathlib.Path("tests/postprocessed.csv")
+    reference_file = pathlib.Path("examples/data/postprocessed.csv")
     
-    actual_hash = hashlib.sha256(content).hexdigest()
-    assert actual_hash == EXPECTED_HASH, (
-        f"postprocessed.csv has changed!\n"
-        f"Expected: {EXPECTED_HASH}\n"
-        f"Actual:   {actual_hash}\n"
-        f"Update EXPECTED_HASH in tests/test_results_constancy.py if this change is intentional."
+    with open(reference_file, "rb") as f:
+        expected = f.read()
+    with open(test_file, "rb") as f:
+        actual = f.read()
+    
+    assert actual == expected, (
+        f"postprocessed.csv differs from reference!\n"
+        f"Update {reference_file} if this change is intentional."
     )
 
 
