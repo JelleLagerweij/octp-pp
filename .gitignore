@@ -11,12 +11,16 @@
 !.git/hooks/
 !.git/hooks/pre-commit
 
+# Allow GitHub workflows
+!.github/workflows/
+
 # Re-include specific file types
 !*.toml
 !*.rs
 !*.py
 !*.sh
 !*.ipynb
+!*.yml
 !*.lammps
 #!*.log
 !*.lammpstrj
