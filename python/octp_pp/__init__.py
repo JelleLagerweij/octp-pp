@@ -1043,8 +1043,7 @@ class PP_OCTP:
         self,
         ion_names: list[str],
         ion_charges: list[float],
-        method: str = "nernst-einstein",
-        YH_correction: bool = True,
+        method: str = "direct"
     ) -> None:
         """Compute electrical conductivity (S/m) using specified method.
 
@@ -1059,10 +1058,7 @@ class PP_OCTP:
             - "direct": Onsager coefficients (requires Onsager results)
             - "nernst-einstein": Nernst-Einstein formula (requires self-diffusivity results)
             - "nernst-einstein-YH": Nernst-Einstein with YH correction
-            Default: "nernst-einstein"
-        YH_correction : bool
-            Whether to apply YH correction (only used with "nernst-einstein" method).
-            Default: True
+            Default: "direct"
         """
         valid_methods = {"direct", "nernst-einstein", "nernst-einstein-YH"}
         if method not in valid_methods:
@@ -1119,7 +1115,7 @@ class PP_OCTP:
             particle_counts = [self.N_per_group[self.groups.index(n)] for n in ion_names]
 
             # For nernst-einstein-YH method, force YH_correction=True
-            use_yh = YH_correction if method == "nernst-einstein" else True
+            use_yh = method == "nernst-einstein-YH"
             correction_suffix = "YH_cor " if use_yh else ""
 
             electrical_conductivity = unc.ufloat(0, 0)
@@ -1285,36 +1281,4 @@ def biassed_random_walk(
     mixture.results[f"Diff CBRW {correlation_prefix}{hopping_species}/[m^2/s]"] = [(self_diffusivity + diffusivity_brw).n, (self_diffusivity + diffusivity_brw).s, sample_count]
 
 
-# ─── Tests ─────────────────────────────────────────────────────────────────────
 
-import pytest
-
-
-def test_pp_octp_initialization():
-    """Test PP_OCTP can be initialized with test data."""
-    import os
-    data_dir = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "data")
-    if not os.path.exists(data_dir):
-        pytest.skip("Test data directory not found")
-    try:
-        pp = PP_OCTP(data_dir, ["run_1"], groups=["wat"], dt=2, plotting=False)
-        assert pp is not None
-    except Exception as e:
-        pytest.skip(f"PP_OCTP initialization failed: {e}")
-
-
-def test_pp_octp_with_plotting_false():
-    """Test that plotting=False works correctly (no interactive backend needed)."""
-    import os
-    data_dir = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "data")
-    if not os.path.exists(data_dir):
-        pytest.skip("Test data directory not found")
-    try:
-        pp = PP_OCTP(data_dir, ["run_1"], groups=["wat"], dt=2, plotting=False)
-        assert pp is not None
-    except Exception as e:
-        pytest.skip(f"Plotting=False test failed: {e}")
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])

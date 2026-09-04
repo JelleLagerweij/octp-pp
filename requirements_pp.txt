@@ -8,6 +8,7 @@ executing==2.2.1
 fastjsonschema==2.22.2
 git-filter-repo==2.47.0
 h5py==3.16.0
+pytest>=8.0.0
 ipykernel==7.3.0
 ipython==9.17.1
 ipython_pygments_lexers==1.1.1
