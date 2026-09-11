@@ -322,6 +322,8 @@ fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
 /// Returns `(D, t_fit, fit)`.  On failure returns `(NaN, [t[0]], [msd[0]])`.
 ///
 /// This is a direct translation of the original `diff_calculator` method.
+/// The `min_displacement` parameter (in meters) is squared and used to filter out
+/// MSD values (using absolute value) below this threshold before fitting.
 #[pyfunction]
 fn diff_calculator(
     time: Vec<f64>,
@@ -330,17 +332,39 @@ fn diff_calculator(
     min_window: usize,
     max_window: usize,
     max_error: f64,
+    min_displacement: f64,
 ) -> (f64, Vec<f64>, Vec<f64>) {
     let n = time.len();
     if n == 0 || msd_in.len() != n {
         return (f64::NAN, Vec::new(), Vec::new());
     }
 
-    let time_log: Vec<f64> = time.iter().map(|x| x.log10()).collect();
-    let msd_log: Vec<f64> = msd_in.iter().map(|x| x.abs().log10()).collect();
+    // Square the min_displacement to get the threshold
+    let min_displacement_squared = min_displacement.powi(2);
 
-    let i_min = (margin * n as f64) as usize;
-    let i_max = ((1.0 - margin) * n as f64) as usize;
+    // Filter out MSD values below the threshold (using absolute value to handle negative MSDs)
+    let mut filtered_indices: Vec<usize> = Vec::new();
+    for (idx, &msd_val) in msd_in.iter().enumerate() {
+        if msd_val.abs() >= min_displacement_squared {
+            filtered_indices.push(idx);
+        }
+    }
+
+    // If filtering removed all data points, return NaN
+    if filtered_indices.is_empty() {
+        return (f64::NAN, Vec::new(), Vec::new());
+    }
+
+    // Create filtered time and msd vectors
+    let filtered_time: Vec<f64> = filtered_indices.iter().map(|&idx| time[idx]).collect();
+    let filtered_msd: Vec<f64> = filtered_indices.iter().map(|&idx| msd_in[idx]).collect();
+    let n_filtered = filtered_time.len();
+
+    let time_log: Vec<f64> = filtered_time.iter().map(|x| x.log10()).collect();
+    let msd_log: Vec<f64> = filtered_msd.iter().map(|x| x.abs().log10()).collect();
+
+    let i_min = (margin * n_filtered as f64) as usize;
+    let i_max = ((1.0 - margin) * n_filtered as f64) as usize;
 
     let outer_end = i_max.saturating_sub(min_window);
 
@@ -350,7 +374,7 @@ fn diff_calculator(
 
     for i in i_min..outer_end {
         // original: skip if time[i] == time[i+1]
-        if i + 1 < n && (time[i] - time[i + 1]).abs() < f64::EPSILON * time[i].abs().max(1.0) {
+        if i + 1 < n_filtered && (filtered_time[i] - filtered_time[i + 1]).abs() < f64::EPSILON * filtered_time[i].abs().max(1.0) {
             continue;
         }
 
@@ -359,7 +383,7 @@ fn diff_calculator(
         let j_end = max_window.min(j_upper);
 
         for j in min_window..j_end {
-            if i + j > n {
+            if i + j > n_filtered {
                 break;
             }
             let (slope, _) = linreg(&time_log[i..i + j], &msd_log[i..i + j]);
@@ -378,8 +402,8 @@ fn diff_calculator(
 
     match (ibest, jbest) {
         (Some(i), Some(j)) => {
-            let time_fit = time[i..i + j].to_vec();
-            let msd_fit = msd_in[i..i + j].to_vec();
+            let time_fit = filtered_time[i..i + j].to_vec();
+            let msd_fit = filtered_msd[i..i + j].to_vec();
             let (d, b) = linreg(&time_fit, &msd_fit);
             let fit: Vec<f64> = time_fit.iter().map(|&time_i| d * time_i + b).collect();
             (d, time_fit, fit)

@@ -1,3 +1,4 @@
+# TODO: check the units of the MSD's (ALL)
 """octp_pp — OCTP LAMMPS post-processing with a Rust core and Plotly visualisation."""
 
 from __future__ import annotations
@@ -164,7 +165,7 @@ class PP_OCTP:
 
     # ── mandatory properties ──────────────────────────────────────────────────
 
-    def mandatory_properties(self) -> None:
+    def mandatory_properties(self, filter_time: float | None = None, plotting: bool = False) -> None:
         """Compute volume, box size, temperature, and particle counts.
 
         This is called automatically by every optional method if it has not
@@ -180,7 +181,7 @@ class PP_OCTP:
         self.box_length = box_length
         self.results["Volume/[m^3]"] = self.repacking_results(volume)
         self.results["Box size/[m]"] = self.repacking_results(box_length)
-
+        
         # Temperature
         temperature = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
@@ -188,23 +189,35 @@ class PP_OCTP:
             temperature_i = np.array(data["c_T"])
             temperature[i] = float(np.mean(temperature_i))
 
-            if self.plotting:
+            if self.plotting or plotting:
+                plot_data = np.copy(temperature_i)
                 time = np.array(data["TimeStep"]) * self.dt
-                fig = self._get_fig("temperature")
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt  # fallback to dt if only one data point
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * 1000 > time_spacing:
+                        # Convert filter_time (ps) to number of data points
+                        span = filter_time * 1000 / time_spacing
+                        plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
+                fig = self._get_fig("temperature NVT")
                 fig.add_trace(go.Scatter(
-                    x=time, y=temperature_i,
+                    x=time, y=plot_data,
                     name=self.f_runs[i],
                     line=dict(color=_color(i)),
                 ))
 
-        if self.plotting:
-            fig = self._get_fig("temperature")
+        if self.plotting or plotting:
+            fig = self._get_fig("temperature NVT")
             fig.update_layout(
-                title="temperature",
+                title="temperature NVT",
                 xaxis_title="time (fs)",
                 yaxis_title="temperature (K)",
             )
-            self._show("temperature")
+            self._show("temperature NVT")
 
         self.temperature = temperature
         self.results["Temperature/[K]"] = [float(np.mean(temperature)), float(np.std(temperature)), len(self.f_file)]
@@ -241,7 +254,7 @@ class PP_OCTP:
         plotting : bool
             Whether to create a plot with data from all runs. Default is False.
         filter_time : float or None
-            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
             
         Returns
@@ -296,9 +309,9 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt  # fallback to dt if only one data point
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time > time_spacing:
-                        # Convert filter_time (fs) to number of data points
-                        span = filter_time / time_spacing
+                    if filter_time * 1000 > time_spacing:
+                        # Convert filter_time (ps) to number of data points
+                        span = filter_time * 1000 / time_spacing
                         plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
                 fig = self._get_fig(f"{property} {ensemble}")
                 fig.add_trace(go.Scatter(
@@ -331,11 +344,11 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         """
         if not self.mandatory_ran:
-            self.mandatory_properties()
+            self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
         pressure_list = []
         for i in range(len(self.f_file)):
@@ -352,8 +365,8 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time > time_spacing:
-                        span = filter_time / time_spacing
+                    if filter_time * 1000 > time_spacing:
+                        span = filter_time * 1000 / time_spacing
                         pressure_plot = pd.DataFrame(pressure_i).ewm(span=span).mean().values.flatten()
                     else:
                         pressure_plot = pressure_i
@@ -390,11 +403,11 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         """
         if not self.mandatory_ran:
-            self.mandatory_properties()
+            self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
         conversion_factor = unit_conversion
         total_energy_list = []
@@ -412,8 +425,8 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time > time_spacing:
-                        span = filter_time / time_spacing
+                    if filter_time * 1000 > time_spacing:
+                        span = filter_time * 1000 / time_spacing
                         total_energy_plot = pd.DataFrame(total_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
                     else:
                         total_energy_plot = total_energy_i * conversion_factor
@@ -450,11 +463,11 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window for exponential weighted moving average filtering in fs (for plotted data only).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         """
         if not self.mandatory_ran:
-            self.mandatory_properties()
+            self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
         conversion_factor = unit_conversion
         potential_energy_list = []
@@ -472,8 +485,8 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time > time_spacing:
-                        span = filter_time / time_spacing
+                    if filter_time * 1000 > time_spacing:
+                        span = filter_time * 1000 / time_spacing
                         potential_energy_plot = pd.DataFrame(potential_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
                     else:
                         potential_energy_plot = potential_energy_i * conversion_factor
@@ -747,7 +760,7 @@ class PP_OCTP:
 
     # ── transport properties ──────────────────────────────────────────────────
 
-    def viscosity(self, plotting: bool = False, msd_type: str = "all") -> None:
+    def viscosity(self, plotting: bool = False, msd_type: str = "all", min_displacement: float = 0.0) -> None:
         """Compute viscosity (Pa·s) using specified MSD type.
         
         Args:
@@ -757,6 +770,10 @@ class PP_OCTP:
                      Jamali et al. 2019 https://doi.org/10.1021/acs.jcim.8b00939
                      all2 uses the method taken from:
                      Franco & Firoozabadi 2023 https://doi.org/10.1021/acs.jpcb.3c04994
+            min_displacement: Minimum displacement threshold (in meters) for MSD filtering.
+                     MSD values below min_displacement^2 are ignored in the fitting procedure.
+                     If fitting fails with this value, it will retry with min_displacement=0.0.
+                     Default: 0.0 (no filtering).
 
 
         """
@@ -784,7 +801,7 @@ class PP_OCTP:
                 msd_key = f"MSD_{msd_type}"
             
             msd_data = np.array(data[msd_key])
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data)
+            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data, min_displacement=min_displacement)
             viscosity[i] = diffusion_coefficient * conversion_factor
 
             if self.plotting or plotting:
@@ -810,12 +827,23 @@ class PP_OCTP:
                 yaxis_type="log",
             )
             self._show(f"viscosity {msd_type}")
-
-        self.visc = viscosity
+        if msd_type == "all":
+            self.visc = viscosity
         self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(viscosity)
 
-    def thermal_conductivity(self, plotting: bool = False) -> None:
-        """Compute thermal conductivity (W/(m·K))."""
+    def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0) -> None:
+        """Compute thermal conductivity (W/(m·K)).
+        
+        Parameters
+        ----------
+        plotting : bool
+            Whether to generate plots. Default is False.
+        min_displacement : float
+            Minimum displacement threshold (in meters) for MSD filtering.
+            MSD values below min_displacement^2 are ignored in the fitting procedure.
+            If fitting fails with this value, it will retry with min_displacement=0.0.
+            Default: 0.0 (no filtering).
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -827,7 +855,7 @@ class PP_OCTP:
             msd_all = np.array(data["MSD_all"])
             conversion_factor = 6.9477e4 / (self.temperature[i] ** 2)
 
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all)
+            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
             thermal_conductivity[i] = diffusion_coefficient * conversion_factor
 
             if self.plotting or plotting:
@@ -859,10 +887,22 @@ class PP_OCTP:
     def self_diffusivity(
         self,
         YH_correction: bool = False,
-        box_size_check: bool = False,
+        min_displacement: float = 0.0,
         plotting: bool = False,
     ) -> None:
-        """Compute self-diffusion coefficients (m²/s) for every group."""
+        """Compute self-diffusion coefficients (m²/s) for every group.
+        
+        Parameters
+        ----------
+        YH_correction : bool
+            Whether to apply Yeh-Hummer correction. Default is False.
+        min_displacement : float
+            Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
+            If fitting fails with this value, it will retry with min_displacement=0.0.
+            Default is 0.0.
+        plotting : bool
+            Whether to create plots. Default is False.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -883,23 +923,22 @@ class PP_OCTP:
             for i in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
                 time = np.array(data["Time"])
-                mean_squared_displacement = np.array(data[f"MSD__{group}"])
+                mean_squared_displacement = np.array(data[f"MSD__{group}"])/particle_count
 
-                box_length = self.box_length[i] / angstrom_to_meter if box_size_check else 0.0
-                conversion_factor = angstrom_to_meter ** 2 / (particle_count * femtosecond_to_second)
-                diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, box_length=box_length)
+                conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
+                diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, min_displacement=min_displacement)
                 self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
 
                 if self.plotting or plotting:
                     fig_name = f"D_self {group}"
                     fig = self._get_fig(fig_name)
                     fig.add_trace(go.Scatter(
-                        x=time, y=mean_squared_displacement * conversion_factor,
+                        x=time, y=mean_squared_displacement,
                         mode="markers", name=self.f_runs[i],
                         marker=dict(color=_color(i), size=4),
                     ))
                     fig.add_trace(go.Scatter(
-                        x=time_fit, y=fit * conversion_factor,
+                        x=time_fit, y=fit,
                         mode="lines", showlegend=False,
                         line=dict(color=_color(i), dash="dot"),
                     ))
@@ -910,7 +949,7 @@ class PP_OCTP:
                 fig.update_layout(
                     title=fig_name,
                     xaxis_title="time (fs)",
-                    yaxis_title=f"msd {group} (m²)",
+                    yaxis_title=f"msd {group} (Å²)",
                     xaxis_type="log",
                     yaxis_type="log",
                 )
@@ -925,10 +964,20 @@ class PP_OCTP:
 
     def onsager_coeff(
         self,
-        box_size_check: bool = False,
+        min_displacement: float = 0.0,
         plotting: bool = False,
     ) -> None:
-        """Compute Onsager coefficients (m²/s) for all group pairs."""
+        """Compute Onsager coefficients (m²/s) for all group pairs.
+        
+        Parameters
+        ----------
+        min_displacement : float
+            Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
+            If fitting fails with this value, it will retry with min_displacement=0.0.
+            Default is 0.0.
+        plotting : bool
+            Whether to create plots. Default is False.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -948,29 +997,28 @@ class PP_OCTP:
                     key = f"MSD__{group1}_{group2}"
                     alt = f"MSD__{group2}_{group1}"
                     if key in data:
-                        diffusivity_data = np.array(data[key])
+                        diffusivity_data = np.array(data[key])/total_particle_count
                     elif alt in data:
-                        diffusivity_data = np.array(data[alt])
+                        diffusivity_data = np.array(data[alt])/total_particle_count
                     else:
                         raise KeyError(
                             f"Onsager column not found for {group1}-{group2}"
                         )
 
-                    box_length = self.box_length[k] / angstrom_to_meter if box_size_check else 0.0
-                    conversion_factor = angstrom_to_meter ** 2 / (total_particle_count * femtosecond_to_second)
-                    diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, box_length=box_length)
+                    conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
+                    diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, min_displacement=min_displacement)
                     onsager_coefficient[k] = diffusion_coefficient * conversion_factor
 
                     if self.plotting or plotting:
                         fig_name = f"D_Onsag {group1} {group2}"
                         fig = self._get_fig(fig_name)
                         fig.add_trace(go.Scatter(
-                            x=time, y=np.abs(diffusivity_data) * conversion_factor,
+                            x=time, y=np.abs(diffusivity_data),
                             mode="markers", name=self.f_runs[k],
                             marker=dict(color=_color(k), size=4),
                         ))
                         fig.add_trace(go.Scatter(
-                            x=time_fit, y=fit * conversion_factor,
+                            x=time_fit, y=fit,
                             mode="lines", showlegend=False,
                             line=dict(color=_color(k), dash="dot"),
                         ))
@@ -981,7 +1029,7 @@ class PP_OCTP:
                     fig.update_layout(
                         title=fig_name,
                         xaxis_title="time (fs)",
-                        yaxis_title=f"msd {group1} {group2} (m²)",
+                        yaxis_title=f"msd {group1} {group2} (Å²)",
                         xaxis_type="log",
                         yaxis_type="log",
                     )
@@ -1013,25 +1061,59 @@ class PP_OCTP:
         self,
         time: np.ndarray,
         mean_squared_displacement: np.ndarray,
-        box_length: float | None = None,
+        min_displacement: float = 0.0,
     ) -> tuple[float, np.ndarray, np.ndarray]:
         """Fit MSD data to extract a transport coefficient.
 
-        Thin wrapper around the Rust implementation.  Optionally warns when
-        the fitted MSD range is smaller than the simulation box (*box_length* is the
-        box length in Angstrom, passed as ``box_size_check``).
+        Thin wrapper around the Rust implementation. Passes min_displacement to the
+        Rust function which applies the filtering internally. If fitting fails with
+        min_displacement > 0, it will retry with min_displacement=0.0 and issue a warning.
+        
+        The `min_displacement` parameter allows filtering out unphysical small-displacement
+        data points that can arise from particle caging, numerical noise, or insufficient
+        sampling at short timescales. By setting min_displacement > 0, all MSD values
+        below min_displacement^2 are excluded from the fitting procedure, ensuring that
+        only the physically meaningful diffusive regime is considered.
+        
+        Parameters
+        ----------
+        time : np.ndarray
+            Time values for MSD data.
+        mean_squared_displacement : np.ndarray
+            MSD values corresponding to time.
+        min_displacement : float
+            Minimum displacement threshold (in meters). The Rust function will square this
+            and filter out all MSD data points below this threshold before attempting
+            the fit. If the filtered dataset is empty or fitting fails, and min_displacement > 0,
+            a warning is issued and the function retries with min_displacement=0.0.
+            Default is 0.0 (no filtering).
+            
+        Returns
+        -------
+        tuple[float, np.ndarray, np.ndarray]
+            diffusion_coefficient : float
+                The fitted diffusion coefficient (slope of MSD vs time).
+            time_fit : np.ndarray
+                The time values used in the final fit.
+            fit : np.ndarray
+                The fitted MSD values corresponding to time_fit.
         """
+        # Try with the given min_displacement
         diffusion_coefficient, time_fit, fit = _core.diff_calculator(
             time.tolist(), mean_squared_displacement.tolist(),
             self.margin, self.min_window, self.max_window, self.max_error,
+            min_displacement,
         )
-        if box_length is not None and not np.isnan(diffusion_coefficient):
-            msd_range = abs(float(mean_squared_displacement[len(time_fit) - 1]) - float(mean_squared_displacement[0]))
-            if msd_range < box_length ** 2:
-                print(
-                    "MSD fit is smaller than simulation box",
-                    msd_range, "versus", box_length ** 2,
-                )
+        
+        # If it failed (NaN) and min_displacement > 0, retry with 0.0
+        if np.isnan(diffusion_coefficient) and min_displacement > 0:
+            warnings.warn(f"Fitting failed with min_displacement={min_displacement}, retrying with min_displacement=0.0")
+            diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+                time.tolist(), mean_squared_displacement.tolist(),
+                self.margin, self.min_window, self.max_window, self.max_error,
+                0.0,
+            )
+        
         return diffusion_coefficient, np.array(time_fit), np.array(fit)
 
     def repacking_results(self, transport_property_array: np.ndarray) -> list:
