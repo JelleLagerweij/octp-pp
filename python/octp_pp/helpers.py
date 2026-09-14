@@ -18,10 +18,10 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import fsolve
 
-from octp_pp import _octp_pp as _core   # type: ignore[import-untyped]
+from octp_pp import _octp_pp as _core  # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
-    from octp_pp import PP_OCTP
+    from octp_pp import PP_OCTP  # noqa: F401
 
 # ─── constants ────────────────────────────────────────────────────────────────
 
@@ -515,7 +515,7 @@ def retrieve_property(
 
 # ─── internal ─────────────────────────────────────────────────────────────────
 
-def _to_list(x: float | int | np.ndarray) -> list[float]:
+def _to_list(x: float | np.ndarray) -> list[float]:
     """Convert scalar or numpy array to a plain Python list for Rust FFI."""
     if isinstance(x, (int, float, np.floating, np.integer)):
         return [float(x)]  # type: ignore[misc]

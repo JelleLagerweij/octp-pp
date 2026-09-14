@@ -3,20 +3,19 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import scipy.constants as co
 import scipy.integrate as inter
-from scipy.interpolate import Akima1DInterpolator
 import uncertainties as unc
 from plotly.subplots import make_subplots
-import plotly.graph_objects as go
-import warnings
+from scipy.interpolate import Akima1DInterpolator
 
 from . import _octp_pp as _core  # type: ignore[import-untyped]
-
 
 # ─── colour helpers (matches matplotlib tab10) ───────────────────────────────
 _TAB10 = [
@@ -207,7 +206,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=plot_data,
                     name=self.f_runs[i],
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
 
         if self.plotting or plotting:
@@ -317,7 +316,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=plot_data,
                     name=self.f_runs[i],
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
         
         # Configure and show the plot
@@ -376,7 +375,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=pressure_plot * 1e-5,
                     name=f"{self.f_runs[i]}, p_ave={pressure_list[-1]*1e-5:.2f} bar",
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
 
         if self.plotting or plotting:
@@ -436,7 +435,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=total_energy_plot,
                     name=self.f_runs[i],
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
 
         if self.plotting or plotting:
@@ -496,7 +495,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=potential_energy_plot,
                     name=self.f_runs[i],
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
 
         if self.plotting or plotting:
@@ -671,12 +670,12 @@ class PP_OCTP:
                     fig = self.figures[figure_name]
                     fig.add_trace(
                         go.Scatter(x=radius, y=radial_distribution, name=self.f_runs[k],
-                                   line=dict(color=_color(k))),
+                                   line={"color": _color(k)}),
                         secondary_y=False,
                     )
                     fig.add_trace(
                         go.Scatter(x=radius, y=coordination_run, name=self.f_runs[k],
-                                   showlegend=False, line=dict(color=_color(k))),
+                                   showlegend=False, line={"color": _color(k)}),
                         secondary_y=True,
                     )
 
@@ -692,10 +691,10 @@ class PP_OCTP:
                 fig.add_trace(
                     go.Scatter(
                         x=[position_rep[0]], y=[value_rep[0]],
-                        error_x=dict(value=position_rep[1], visible=True),
-                        error_y=dict(value=value_rep[1], visible=True),
+                        error_x={"value": position_rep[1], "visible": True},
+                        error_y={"value": value_rep[1], "visible": True},
                         mode="markers",
-                        marker=dict(color="red", size=10),
+                        marker={"color": "red", "size": 10},
                         name="Mean ± std",
                     ),
                     secondary_y=True,
@@ -745,7 +744,7 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=angle, y=prob,
                     name=self.f_runs[i],
-                    line=dict(color=_color(i)),
+                    line={"color": _color(i)},
                 ))
 
         if self.plotting or plotting:
@@ -754,7 +753,7 @@ class PP_OCTP:
                 title="bond angles",
                 xaxis_title="angle (degrees)",
                 yaxis_title="Probability",
-                xaxis=dict(range=[start, stop]),
+                xaxis={"range": [start, stop]},
             )
             self._show("bond angles")
 
@@ -809,12 +808,12 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=np.abs(msd_data) * conversion_factor,
                     mode="markers", name=self.f_runs[i],
-                    marker=dict(color=_color(i), size=4),
+                    marker={"color": _color(i), "size": 4},
                 ))
                 fig.add_trace(go.Scatter(
                     x=time_fit, y=fit * conversion_factor,
                     mode="lines", showlegend=False,
-                    line=dict(color=_color(i), dash="dot"),
+                    line={"color": _color(i), "dash": "dot"},
                 ))
 
         if self.plotting or plotting:
@@ -863,12 +862,12 @@ class PP_OCTP:
                 fig.add_trace(go.Scatter(
                     x=time, y=np.abs(msd_all) * conversion_factor,
                     mode="markers", name=self.f_runs[i],
-                    marker=dict(color=_color(i), size=4),
+                    marker={"color": _color(i), "size": 4},
                 ))
                 fig.add_trace(go.Scatter(
                     x=time_fit, y=fit * conversion_factor,
                     mode="lines", showlegend=False,
-                    line=dict(color=_color(i), dash="dot"),
+                    line={"color": _color(i), "dash": "dot"},
                 ))
 
         if self.plotting or plotting:
@@ -935,12 +934,12 @@ class PP_OCTP:
                     fig.add_trace(go.Scatter(
                         x=time, y=mean_squared_displacement,
                         mode="markers", name=self.f_runs[i],
-                        marker=dict(color=_color(i), size=4),
+                        marker={"color": _color(i), "size": 4},
                     ))
                     fig.add_trace(go.Scatter(
                         x=time_fit, y=fit,
                         mode="lines", showlegend=False,
-                        line=dict(color=_color(i), dash="dot"),
+                        line={"color": _color(i), "dash": "dot"},
                     ))
 
             if self.plotting or plotting:
@@ -1015,12 +1014,12 @@ class PP_OCTP:
                         fig.add_trace(go.Scatter(
                             x=time, y=np.abs(diffusivity_data),
                             mode="markers", name=self.f_runs[k],
-                            marker=dict(color=_color(k), size=4),
+                            marker={"color": _color(k), "size": 4},
                         ))
                         fig.add_trace(go.Scatter(
                             x=time_fit, y=fit,
                             mode="lines", showlegend=False,
-                            line=dict(color=_color(k), dash="dot"),
+                            line={"color": _color(k), "dash": "dot"},
                         ))
 
                 if self.plotting or plotting:
@@ -1258,9 +1257,9 @@ def biassed_random_walk(
 
         molality_oh_value = float(molality_oh)
         mask = (
-            experimental_molality_oh.round(1) == round(molality_oh_value, 1)
+            np.isclose(experimental_molality_oh.round(1), round(molality_oh_value, 1), atol=0.05)
             if molality_oh_value < 1.25
-            else experimental_molality_oh.round(0) == float(round(molality_oh_value))
+            else np.isclose(experimental_molality_oh.round(0), float(round(molality_oh_value)), atol=0.05)
         )
         if not mask.any():
             if debug:
@@ -1285,14 +1284,14 @@ def biassed_random_walk(
         molality_oh_value = float(molality_oh)
         molality_scn_value = float(molality_scn)
         mask_oh = (
-            experimental_molality_oh.round(1) == round(molality_oh_value, 1)
+            np.isclose(experimental_molality_oh.round(1), round(molality_oh_value, 1), atol=0.05)
             if molality_oh_value < 1.25
-            else experimental_molality_oh.round(0) == float(round(molality_oh_value))
+            else np.isclose(experimental_molality_oh.round(0), float(round(molality_oh_value)), atol=0.05)
         )
         mask_scn = (
-            experimental_molality_scn.round(1) == round(molality_scn_value, 1)
+            np.isclose(experimental_molality_scn.round(1), round(molality_scn_value, 1), atol=0.05)
             if molality_scn_value < 1.25
-            else experimental_molality_scn.round(0) == float(round(molality_scn_value))
+            else np.isclose(experimental_molality_scn.round(0), float(round(molality_scn_value)), atol=0.05)
         )
         mask = mask_oh & mask_scn
         if not mask.any():

@@ -6,6 +6,7 @@ use std::fs;
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 /// Ordinary-least-squares slope and intercept for (x, y) pairs.
+#[allow(clippy::many_single_char_names, clippy::cast_precision_loss)]
 fn linreg(x: &[f64], y: &[f64]) -> (f64, f64) {
     let n = x.len() as f64;
     let sx: f64 = x.iter().sum();
@@ -31,13 +32,14 @@ fn clean_line(line: &str) -> String {
 /// Parse OCTP MSD output files (viscosity.dat, diffself.dat, diffonsag.dat,
 /// thermconductivity.dat, rdf.dat).
 ///
-/// Locates the header by finding the last line whose lstrip() starts with
-/// "#Time" (same heuristic as the original Python `read()` function).
+/// Locates the header by finding the last line whose `lstrip()` starts with
+/// `"#Time"` (same heuristic as the original Python `read()` function).
 /// For rdf.dat the first line already IS the header so the default row=0
-/// is kept when no "#Time" line is present.
+/// is kept when no `"#Time"` line is present.
 ///
 /// Returns a Python dict mapping column name → list[float].
 #[pyfunction]
+#[allow(clippy::cast_precision_loss)]
 fn parse_octp_file(py: Python, path: &str) -> PyResult<Py<PyDict>> {
     let content = fs::read_to_string(path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{path}: {e}")))?;
@@ -73,13 +75,12 @@ fn parse_octp_file(py: Python, path: &str) -> PyResult<Py<PyDict>> {
         }
         let mut vals = vec![0f64; ncols];
         let mut ok = true;
-        for (j, part) in parts[..ncols].iter().enumerate() {
-            match part.parse::<f64>() {
-                Ok(v) => vals[j] = v,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
+        for (j, part) in parts.iter().take(ncols).enumerate() {
+            if let Ok(v) = part.parse::<f64>() {
+                vals[j] = v;
+            } else {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -96,7 +97,7 @@ fn parse_octp_file(py: Python, path: &str) -> PyResult<Py<PyDict>> {
     Ok(dict.into())
 }
 
-/// Parse a thermodynamic properties file (e.g. nvt_prod.dat).
+/// Parse a thermodynamic properties file (e.g. `nvt_prod.dat`).
 ///
 /// Line 0 is a title comment and is skipped.
 /// Line 1 has the column names after stripping the leading '#'.
@@ -104,6 +105,7 @@ fn parse_octp_file(py: Python, path: &str) -> PyResult<Py<PyDict>> {
 ///
 /// Returns a Python dict mapping column name → list[float].
 #[pyfunction]
+#[allow(clippy::cast_precision_loss)]
 fn parse_thermoprop(py: Python, path: &str) -> PyResult<Py<PyDict>> {
     let content = fs::read_to_string(path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{path}: {e}")))?;
@@ -130,13 +132,12 @@ fn parse_thermoprop(py: Python, path: &str) -> PyResult<Py<PyDict>> {
         }
         let mut vals = vec![0f64; ncols];
         let mut ok = true;
-        for (j, part) in parts[..ncols].iter().enumerate() {
-            match part.parse::<f64>() {
-                Ok(v) => vals[j] = v,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
+        for (j, part) in parts.iter().take(ncols).enumerate() {
+            if let Ok(v) = part.parse::<f64>() {
+                vals[j] = v;
+            } else {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -168,10 +169,8 @@ fn parse_volume_density(path: &str) -> PyResult<f64> {
 
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let Ok(v) = parts[1].parse::<f64>() {
-                return Ok(v);
-            }
+        if parts.len() >= 2 && parts[1].parse::<f64>().is_ok() {
+            return Ok(parts[1].parse::<f64>().unwrap());
         }
     }
 
@@ -180,7 +179,7 @@ fn parse_volume_density(path: &str) -> PyResult<f64> {
     ))
 }
 
-/// Parse a bond-angle histogram file (e.g. npt_prod_angle.dat).
+/// Parse a bond-angle histogram file (e.g. `npt_prod_angle.dat`).
 ///
 /// Line layout:
 ///   0  title comment             → skip
@@ -192,6 +191,7 @@ fn parse_volume_density(path: &str) -> PyResult<f64> {
 /// Returns a Python dict mapping column name → list[float].
 /// Column names include "Coord" and "Count/Total".
 #[pyfunction]
+#[allow(clippy::cast_precision_loss)]
 fn parse_bond_angle(py: Python, path: &str) -> PyResult<Py<PyDict>> {
     let content = fs::read_to_string(path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{path}: {e}")))?;
@@ -219,13 +219,12 @@ fn parse_bond_angle(py: Python, path: &str) -> PyResult<Py<PyDict>> {
         }
         let mut vals = vec![0f64; ncols];
         let mut ok = true;
-        for (j, part) in parts[..ncols].iter().enumerate() {
-            match part.parse::<f64>() {
-                Ok(v) => vals[j] = v,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
+        for (j, part) in parts.iter().take(ncols).enumerate() {
+            if let Ok(v) = part.parse::<f64>() {
+                vals[j] = v;
+            } else {
+                ok = false;
+                break;
             }
         }
         if ok {
@@ -256,14 +255,9 @@ fn read_group_count(log_path: &str, group_name: &str) -> PyResult<u64> {
     let lines: Vec<&str> = content.lines().collect();
 
     for (i, &line) in lines.iter().enumerate() {
-        if line.contains(&search) {
-            if let Some(&next) = lines.get(i + 1) {
-                if let Some(word) = next.split_whitespace().next() {
-                    if let Ok(n) = word.parse::<u64>() {
-                        return Ok(n);
-                    }
-                }
-            }
+        if line.contains(&search) && lines.get(i + 1).and_then(|next| next.split_whitespace().next()).and_then(|word| word.parse::<u64>().ok()).is_some() {
+            let n = lines.get(i + 1).and_then(|next| next.split_whitespace().next()).and_then(|word| word.parse::<u64>().ok()).unwrap();
+            return Ok(n);
         }
     }
 
@@ -279,6 +273,7 @@ fn read_group_count(log_path: &str, group_name: &str) -> PyResult<u64> {
 /// neighbours on each side.  Returns `neighbor_count + search_start` if no maximum
 /// is found (same fallback as the original Python implementation).
 #[pyfunction]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_precision_loss, clippy::needless_pass_by_value)]
 fn local_maximum_finder(data: Vec<f64>, search_start: usize, neighbor_count: usize) -> usize {
     let fallback = neighbor_count + search_start;
     let len = data.len();
@@ -301,14 +296,15 @@ fn local_maximum_finder(data: Vec<f64>, search_start: usize, neighbor_count: usi
 
 /// Compute nanmean, nanstd (population), and the count of finite values.
 #[pyfunction]
+#[allow(clippy::needless_pass_by_value, clippy::cast_precision_loss)]
 fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
     let valid: Vec<f64> = d_array.into_iter().filter(|x| x.is_finite()).collect();
     let n = valid.len();
     if n == 0 {
         return (f64::NAN, f64::NAN, 0);
     }
-    let mean = valid.iter().sum::<f64>() / n as f64;
-    let var = valid.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64;
+    let mean = valid.iter().sum::<f64>() / (n as f64);
+    let var = valid.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n as f64);
     (mean, var.sqrt(), n)
 }
 
@@ -325,6 +321,14 @@ fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
 /// The `min_displacement` parameter (in meters) is squared and used to filter out
 /// MSD values (using absolute value) below this threshold before fitting.
 #[pyfunction]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::collapsible_if,
+    clippy::needless_pass_by_value,
+    clippy::many_single_char_names
+)]
 fn diff_calculator(
     time: Vec<f64>,
     msd_in: Vec<f64>,
@@ -414,8 +418,8 @@ fn diff_calculator(
 
 // ─── physical constants ───────────────────────────────────────────────────────
 
-const E_CHARGE: f64 = 1.602176634e-19;
-const K_BOLTZMANN: f64 = 1.380649e-23;
+const E_CHARGE: f64 = 1.602_176_634e-19;
+const K_BOLTZMANN: f64 = 1.380_649e-23;
 
 // ─── Brent–Dekker root finder ─────────────────────────────────────────────────
 
@@ -424,6 +428,11 @@ const K_BOLTZMANN: f64 = 1.380649e-23;
 ///
 /// Finds `x ∈ [a, b]` such that `f(x) ≈ 0`.  `f(a)` and `f(b)` must have
 /// opposite signs.  Returns `None` when the bracket condition is not met.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::float_cmp,
+    clippy::items_after_statements
+)]
 fn brent_root<F>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Option<f64>
 where
     F: Fn(f64) -> f64,
@@ -492,13 +501,13 @@ where
 /// Kell (1975) water density in kg/m³ as a function of temperature in °C.
 #[inline]
 fn kell_water_density(temperature_c: f64) -> f64 {
-    (((((-2.8054253e-10 * temperature_c + 1.0556302e-7) * temperature_c - 4.6170461e-5) * temperature_c
-        - 7.9870401e-3)
+    (((((-2.805_425_3e-10 * temperature_c + 1.055_630_2e-7) * temperature_c - 4.617_046_1e-5) * temperature_c
+        - 7.987_040_1e-3)
         * temperature_c
-        + 16.945176)
+        + 16.945_176)
         * temperature_c
-        + 999.83952)
-        / (1.0 + 0.01687985 * temperature_c)
+        + 999.839_52)
+        / (1.0 + 0.016_879_85 * temperature_c)
 }
 
 /// Salt mass fraction from molality (mol/kg water) and molecular weight (g/mol).
@@ -507,7 +516,7 @@ fn mass_fraction_from_molality(molality: f64, molecular_weight: f64) -> f64 {
     (molality * molecular_weight) / (molality * molecular_weight + 1000.0)
 }
 
-/// Laliberte (2007) solution density (kg/m³) for a single (temperature_c [°C], mass_fraction) point.
+/// Laliberte (2007) solution density (kg/m³) for a single (`temperature_c` [°C], `mass_fraction`) point.
 #[inline]
 fn laliberte_density_scalar(temperature_c: f64, mass_fraction: f64, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) -> f64 {
     let rho_wat = kell_water_density(temperature_c);
@@ -538,7 +547,7 @@ fn dewane_poly(p: &[f64], molarity: f64) -> f64 {
 /// Arrays `temperature` and `molality` must have the same length.
 /// `c0`–`c4` are the Laliberte density fit parameters.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
 fn laliberte_density(
     temperature: Vec<f64>,
     molality: Vec<f64>,
@@ -606,7 +615,7 @@ fn laliberte_viscosity(
         .for_each(|viscosity_val, &temperature_val, &molality_val| {
             let temperature_c = temperature_val - 273.15;
             let mass_fraction = mass_fraction_from_molality(molality_val, molecular_weight);
-            let viscosity_water = (temperature_c + 245.9996) / ((0.055943 * temperature_c + 5.284245) * temperature_c + 137.3664);
+            let viscosity_water = (temperature_c + 245.9996) / ((0.055_943 * temperature_c + 5.284_245) * temperature_c + 137.3664);
             let viscosity_solution =
                 ((v1 * mass_fraction.powf(v2) + v3) / (temperature_c * v4 + 1.0)).exp() / (v5 * mass_fraction.powf(v6) + 1.0);
             *viscosity_val = viscosity_solution.powf(mass_fraction) * viscosity_water.powf(1.0 - mass_fraction) * 1e-3; // Pa·s
@@ -630,6 +639,7 @@ fn laliberte_viscosity(
 /// # Returns
 /// σ = Λ(molarity) × molarity / 10  in S/m.
 #[pyfunction]
+#[allow(clippy::needless_pass_by_value)]
 fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<f64>> {
     if limits.len() != 5 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -678,7 +688,7 @@ fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResu
 ///
 /// All arrays must have the same length.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::items_after_statements, clippy::similar_names)]
 fn koh_gilliam_eval(
     temperature: Vec<f64>,
     molality: Vec<f64>,
@@ -712,10 +722,10 @@ fn koh_gilliam_eval(
                 let density = laliberte_density_scalar(temperature_c, mass_fraction, c0, c1, c2, c3, c4);
                 let molarity = mass_fraction * density / molecular_weight; // mol/L
                 const A_LOW_TEMP: f64 = -2.041;
-                const B_LOW_TEMP: f64 = -0.0028;
-                const C_LOW_TEMP: f64 = 0.005332;
+                const B_LOW_TEMP: f64 = -0.002_8;
+                const C_LOW_TEMP: f64 = 0.005_332;
                 const D_LOW_TEMP: f64 = 207.2;
-                const E_LOW_TEMP: f64 = 0.001043;
+                const E_LOW_TEMP: f64 = 0.001_043;
                 const F_LOW_TEMP: f64 = -3e-7;
                 A_LOW_TEMP * molarity
                     + B_LOW_TEMP * molarity * molarity
@@ -726,12 +736,12 @@ fn koh_gilliam_eval(
             } else {
                 // High-T: Gilliam polynomial in mass-fraction percentage
                 let mass_fraction_pct = mass_fraction * 100.0;
-                const A_HIGH_TEMP: f64 = 2.2204e-3;
-                const B_HIGH_TEMP: f64 = -1.3077e-3;
-                const C_HIGH_TEMP: f64 = 3.3647e-4;
-                const D_HIGH_TEMP: f64 = -10.7021;
-                const E_HIGH_TEMP: f64 = 7.0101e-6;
-                const F_HIGH_TEMP: f64 = -3.2033e-9;
+                const A_HIGH_TEMP: f64 = 2.220_4e-3;
+                const B_HIGH_TEMP: f64 = -1.307_7e-3;
+                const C_HIGH_TEMP: f64 = 3.364_7e-4;
+                const D_HIGH_TEMP: f64 = -10.702_1;
+                const E_HIGH_TEMP: f64 = 7.010_1e-6;
+                const F_HIGH_TEMP: f64 = -3.203_3e-9;
                 A_HIGH_TEMP * mass_fraction_pct
                     + B_HIGH_TEMP * mass_fraction_pct * mass_fraction_pct
                     + C_HIGH_TEMP * mass_fraction_pct * temperature_val
@@ -761,7 +771,7 @@ fn koh_gilliam_eval(
 /// * `tolerance` – absolute tolerance on molality (default: 1e-10 mol/kg)
 /// * `maximum_iterations` – maximum Brent iterations per element (default: 200)
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss, clippy::similar_names)]
 fn molarity_to_molality(
     molarity: Vec<f64>,
     temperature: f64,
@@ -832,7 +842,7 @@ fn tau_calculator(
         / (6.0 * K_BOLTZMANN * temperature * box_length.powi(3) * (experimental_conductivity - md_conductivity))
 }
 
-/// Diffusion-coefficient adjustment D_hop = δ² / (6τ) in m²/s.
+/// Diffusion-coefficient adjustment `D_hop` = δ² / (6τ) in m²/s.
 #[pyfunction]
 fn diffusion_adjustment(time_between_hops: f64, hop_distance: f64) -> f64 {
     hop_distance.powi(2) / (6.0 * time_between_hops)
@@ -950,8 +960,8 @@ mod tests {
 
     #[test]
     fn test_physical_constants() {
-        assert_abs_diff_eq!(E_CHARGE, 1.602176634e-19, epsilon = 1e-30);
-        assert_abs_diff_eq!(K_BOLTZMANN, 1.380649e-23, epsilon = 1e-30);
+        assert_abs_diff_eq!(E_CHARGE, 1.602_176_634e-19, epsilon = 1e-30);
+        assert_abs_diff_eq!(K_BOLTZMANN, 1.380_649e-23, epsilon = 1e-30);
     }
 
     // --- Conversion function tests ---
@@ -1136,13 +1146,13 @@ mod tests {
     fn test_local_maximum_finder_no_peak() {
         let data = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         let result = local_maximum_finder(data, 0, 1);
-        assert_eq!(result, 1 + 0);
+        assert_eq!(result, 1);
     }
 
     #[test]
     fn test_local_maximum_finder_plateau() {
         let data = vec![1.0, 5.0, 5.0, 5.0, 1.0];
         let result = local_maximum_finder(data, 0, 1);
-        assert_eq!(result, 1 + 0);
+        assert_eq!(result, 1);
     }
 }
