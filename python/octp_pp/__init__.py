@@ -337,6 +337,7 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         filter_time: float | None = None,
+        print_per_run: bool = False,
     ) -> None:
         """Compute average pressure (Pa) over the production run.
         
@@ -345,6 +346,8 @@ class PP_OCTP:
         filter_time : float or None
             Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
+        print_per_run : bool
+            Whether to print the pressure for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
@@ -354,6 +357,9 @@ class PP_OCTP:
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             pressure_i = np.array(data["c_P"]) * co.atm
             pressure_list.append(float(np.mean(pressure_i)))
+
+            if print_per_run:
+                print(f"Pressure for run {self.f_runs[i]}: {pressure_list[-1]:.6e} Pa")
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
@@ -396,6 +402,7 @@ class PP_OCTP:
         plotting: bool = False,
         filter_time: float | None = None,
         unit_conversion: float = 4.184,
+        print_per_run: bool = False,
     ) -> None:
         """Compute average total energy (kJ).
         
@@ -404,6 +411,8 @@ class PP_OCTP:
         filter_time : float or None
             Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
+        print_per_run : bool
+            Whether to print the total energy for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
@@ -414,6 +423,9 @@ class PP_OCTP:
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             total_energy_i = np.array(data["v_TotEn"])
             total_energy_list.append(float(np.mean(total_energy_i)))
+
+            if print_per_run:
+                print(f"Total energy for run {self.f_runs[i]}: {total_energy_list[-1] * conversion_factor:.6e} kJ")
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
@@ -456,6 +468,7 @@ class PP_OCTP:
         plotting: bool = False,
         filter_time: float | None = None,
         unit_conversion: float = 4.184,
+        print_per_run: bool = False,
     ) -> None:
         """Compute average potential energy (kJ).
         
@@ -464,6 +477,8 @@ class PP_OCTP:
         filter_time : float or None
             Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
+        print_per_run : bool
+            Whether to print the potential energy for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
@@ -474,6 +489,9 @@ class PP_OCTP:
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
             potential_energy_i = np.array(data["v_PotEn"])
             potential_energy_list.append(float(np.mean(potential_energy_i) * conversion_factor))
+
+            if print_per_run:
+                print(f"Potential energy for run {self.f_runs[i]}: {potential_energy_list[-1]:.6e} kJ")
 
             if self.plotting or plotting:
                 time = np.array(data["TimeStep"]) * self.dt
@@ -511,21 +529,39 @@ class PP_OCTP:
             float(np.mean(potential_energy_list)), float(np.std(potential_energy_list)), len(self.f_file)
         ]
 
-    def density(self) -> None:
-        """Compute average density (kg/m³) from the NPT ensemble."""
+    def density(self, print_per_run: bool = False) -> None:
+        """Compute average density (kg/m³) from the NPT ensemble.
+        
+        Parameters
+        ----------
+        print_per_run : bool
+            Whether to print the density for each run. Default is False.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        density_list = [
-            _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
-            for i in range(len(self.f_file))
-        ]
+        density_list = []
+        for i in range(len(self.f_file)):
+            density_value = _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
+            density_list.append(density_value)
+            
+            if print_per_run:
+                print(f"Density for run {self.f_runs[i]}: {density_list[-1]:.6e} kg/m^3")
+        
         self.results["Density/[kg/m^3]"] = [
             float(np.mean(density_list)), float(np.std(density_list)), len(self.f_file)
         ]
 
-    def molarity(self, group: str) -> None:
-        """Compute molarity of *group* in mol/l_solution."""
+    def molarity(self, group: str, print_per_run: bool = False) -> None:
+        """Compute molarity of *group* in mol/l_solution.
+        
+        Parameters
+        ----------
+        group : str
+            The group name to compute molarity for.
+        print_per_run : bool
+            Whether to print the molarity for each run. Default is False.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -535,12 +571,30 @@ class PP_OCTP:
         idx = self.groups.index(group)
         particle_count = self.N_per_group[idx]
         molarity = (particle_count / co.N_A) / (self.volume * 1000.0)
+        
+        if print_per_run:
+            for i in range(len(self.f_file)):
+                molarity_i = (particle_count / co.N_A) / (self.volume[i] * 1000.0)
+                print(f"Molarity of {group} for run {self.f_runs[i]}: {molarity_i:.6e} mol/l")
+        
         self.results[f"Molarity {group}/[mol/l]"] = [
             float(np.mean(molarity)), float(np.std(molarity)), len(self.f_file)
         ]
 
-    def molality(self, group: str, solvent_group: str, molecular_weight_solvent: float) -> None:
-        """Compute molality of *group* in mol/kg_solvent."""
+    def molality(self, group: str, solvent_group: str, molecular_weight_solvent: float, print_per_run: bool = False) -> None:
+        """Compute molality of *group* in mol/kg_solvent.
+        
+        Parameters
+        ----------
+        group : str
+            The group name to compute molality for.
+        solvent_group : str
+            The solvent group name.
+        molecular_weight_solvent : float
+            Molecular weight of the solvent in g/mol.
+        print_per_run : bool
+            Whether to print the molality for each run. Default is False.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
@@ -554,6 +608,10 @@ class PP_OCTP:
         idx_s = self.groups.index(solvent_group)
         solvent_particle_count = self.N_per_group[idx_s]
         molality = particle_count / (solvent_particle_count * (molecular_weight_solvent / 1000.0))
+        
+        if print_per_run:
+            print(f"Molality of {group} for run {self.f_runs[0]}: {molality:.6e} mol/kg")
+        
         self.results[f"Molality {group}/[mol/kg]"] = [float(molality), 0, len(self.f_file)]
 
     # ── structural properties ─────────────────────────────────────────────────
@@ -565,6 +623,7 @@ class PP_OCTP:
         neighbor_count: int = 3,
         interpolate_spline: int | None = None,
         min_value: float = 1e-6,
+        print_per_run: bool = False,
     ) -> None:
         """Compute the coordination number for each group around *solvent*.
         
@@ -586,6 +645,8 @@ class PP_OCTP:
             Default is None.
         min_value : float
             Minimum value threshold for interpolation handling. Default is 1e-6.
+        print_per_run : bool
+            Whether to print the coordination number for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
@@ -665,6 +726,8 @@ class PP_OCTP:
                 coordination_position[k] = radius[imin]
                 coordination_value[k] = coordination_run[imin]
 
+                if print_per_run:
+                    print(f"Coordination number {group}-{solvent} in run {self.f_runs[k]}: position={coordination_position[k]:.6e}, value={coordination_value[k]:.6e}")
 
                 if self.plotting or plotting:
                     fig = self.figures[figure_name]
@@ -759,7 +822,7 @@ class PP_OCTP:
 
     # ── transport properties ──────────────────────────────────────────────────
 
-    def viscosity(self, plotting: bool = False, msd_type: str = "all", min_displacement: float = 0.0) -> None:
+    def viscosity(self, plotting: bool = False, msd_type: str = "all", min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute viscosity (Pa·s) using specified MSD type.
         
         Args:
@@ -773,6 +836,8 @@ class PP_OCTP:
                      MSD values below min_displacement^2 are ignored in the fitting procedure.
                      If fitting fails with this value, it will retry with min_displacement=0.0.
                      Default: 0.0 (no filtering).
+            print_per_run : bool
+                Whether to print the viscosity for each run. Default is False.
 
 
         """
@@ -803,6 +868,9 @@ class PP_OCTP:
             diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data, min_displacement=min_displacement)
             viscosity[i] = diffusion_coefficient * conversion_factor
 
+            if print_per_run:
+                print(f"Viscosity ({msd_type}) for run {self.f_runs[i]}: {viscosity[i]:.6e} Pa*s")
+
             if self.plotting or plotting:
                 fig = self._get_fig(f"viscosity {msd_type}")
                 fig.add_trace(go.Scatter(
@@ -830,7 +898,7 @@ class PP_OCTP:
             self.visc = viscosity
         self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(viscosity)
 
-    def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0) -> None:
+    def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K)).
         
         Parameters
@@ -842,6 +910,8 @@ class PP_OCTP:
             MSD values below min_displacement^2 are ignored in the fitting procedure.
             If fitting fails with this value, it will retry with min_displacement=0.0.
             Default: 0.0 (no filtering).
+        print_per_run : bool
+            Whether to print the thermal conductivity for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
@@ -856,6 +926,9 @@ class PP_OCTP:
 
             diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
             thermal_conductivity[i] = diffusion_coefficient * conversion_factor
+
+            if print_per_run:
+                print(f"Thermal conductivity for run {self.f_runs[i]}: {thermal_conductivity[i]:.6e} W/(m*K)")
 
             if self.plotting or plotting:
                 fig = self._get_fig("thermal conductivity")
@@ -888,6 +961,7 @@ class PP_OCTP:
         YH_correction: bool = False,
         min_displacement: float = 0.0,
         plotting: bool = False,
+        print_per_run: bool = False,
     ) -> None:
         """Compute self-diffusion coefficients (m²/s) for every group.
         
@@ -901,6 +975,8 @@ class PP_OCTP:
             Default is 0.0.
         plotting : bool
             Whether to create plots. Default is False.
+        print_per_run : bool
+            Whether to print the self-diffusivity for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
@@ -927,6 +1003,9 @@ class PP_OCTP:
                 conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
                 diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, min_displacement=min_displacement)
                 self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
+
+                if print_per_run:
+                    print(f"Self diffusivity for {group} in run {self.f_runs[i]}: {self_diffusivity[i]:.6e} m^2/s")
 
                 if self.plotting or plotting:
                     fig_name = f"D_self {group}"
@@ -965,6 +1044,7 @@ class PP_OCTP:
         self,
         min_displacement: float = 0.0,
         plotting: bool = False,
+        print_per_run: bool = False,
     ) -> None:
         """Compute Onsager coefficients (m²/s) for all group pairs.
         
@@ -976,6 +1056,8 @@ class PP_OCTP:
             Default is 0.0.
         plotting : bool
             Whether to create plots. Default is False.
+        print_per_run : bool
+            Whether to print the Onsager coefficient for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
@@ -1007,6 +1089,9 @@ class PP_OCTP:
                     conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
                     diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, min_displacement=min_displacement)
                     onsager_coefficient[k] = diffusion_coefficient * conversion_factor
+
+                    if print_per_run:
+                        print(f"Onsager coefficient for {group1}-{group2} in run {self.f_runs[k]}: {onsager_coefficient[k]:.6e} m^2/s")
 
                     if self.plotting or plotting:
                         fig_name = f"D_Onsag {group1} {group2}"
