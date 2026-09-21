@@ -632,24 +632,28 @@ fn laliberte_viscosity(
 ///
 /// # Arguments
 /// * `molarity` – molarity values in mol/L (same length as the desired output)
-/// * `limits` – 5 concentration limits defining 4 contiguous segments
-/// * `coeffs` – 40 polynomial coefficients, row-major:
-///              4 segments × 10 coefficients each [L0, S, e, A, B, C, D, E, F, G]
+/// * `limits` – N concentration limits defining (N-1) contiguous segments (N >= 2)
+/// * `coeffs` – (N-1)*10 polynomial coefficients, row-major:
+///              (N-1) segments × 10 coefficients each [L0, S, e, A, B, C, D, E, F, G]
 ///
 /// # Returns
 /// σ = Λ(molarity) × molarity / 10  in S/m.
 #[pyfunction]
 #[allow(clippy::needless_pass_by_value)]
 fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResult<Vec<f64>> {
-    if limits.len() != 5 {
+    let n_limits = limits.len();
+    if n_limits < 2 {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "limits must have exactly 5 values (defining 4 segments)",
+            "limits must have at least 2 values (defining at least 1 segment)",
         ));
     }
-    if coeffs.len() != 40 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "coeffs must have exactly 40 values (4 segments × 10 coefficients)",
-        ));
+    let n_segments = n_limits - 1;
+    let expected_coeffs = n_segments * 10;
+    if coeffs.len() != expected_coeffs {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "coeffs must have exactly {} values ({} segments × 10 coefficients)",
+            expected_coeffs, n_segments
+        )));
     }
     let molarity_arr = Array1::from(molarity);
     let n = molarity_arr.len();
@@ -657,7 +661,7 @@ fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResu
 
     for (conductivity_val, &molarity_val) in conductivity.iter_mut().zip(molarity_arr.iter()) {
         let mut found = false;
-        for seg in 0..4usize {
+        for seg in 0..n_segments {
             if limits[seg] < molarity_val && molarity_val <= limits[seg + 1] {
                 let p = &coeffs[seg * 10..(seg + 1) * 10];
                 *conductivity_val = dewane_poly(p, molarity_val) * molarity_val / 10.0;
@@ -669,7 +673,7 @@ fn dewane_eval(molarity: Vec<f64>, limits: Vec<f64>, coeffs: Vec<f64>) -> PyResu
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "molarity {molarity_val:.4e} mol/L is outside Dewane bounds \
                  [{:.4e}, {:.4e}]",
-                limits[0], limits[4]
+                limits[0], limits[n_limits - 1]
             )));
         }
     }

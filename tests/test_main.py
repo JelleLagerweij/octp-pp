@@ -1,8 +1,8 @@
 """Unit tests for octp_pp main module."""
 import os
-import pytest
 
 import octp_pp as octp
+import pytest
 
 
 def test_pp_octp_initialization():

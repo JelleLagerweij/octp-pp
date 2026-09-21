@@ -1,19 +1,14 @@
 """Unit tests for octp_pp.helpers module."""
 import numpy as np
-import pytest
-
 from octp_pp.helpers import (
-    load_constants,
+    DELTA_HOP,
+    MOLECULAR_WEIGHTS,
     export_constants,
+    load_constants,
     mass_fraction_to_molality,
     molality_to_mass_fraction,
-    mole_fraction_to_molality,
     molality_to_mole_fraction,
-    MOLECULAR_WEIGHTS,
-    ION_CHARGES,
-    DELTA_HOP,
-    Q_BACK,
-    REACTION_SITES,
+    mole_fraction_to_molality,
 )
 
 
@@ -29,8 +24,8 @@ def test_load_constants():
 
 def test_export_constants():
     """Test that constants can be exported to a file."""
-    import tempfile
     import os
+    import tempfile
     with tempfile.TemporaryDirectory() as tmpdir:
         path = export_constants(dest=tmpdir)
         assert os.path.exists(path)

@@ -1,8 +1,9 @@
 """System integration test: Run full workflow without plotting."""
 from pathlib import Path
-import pytest
+
 import octp_pp as octp
 import octp_pp.helpers as hf
+import pytest
 
 DATA_DIR = Path(__file__).parent.parent / "examples" / "data"
 

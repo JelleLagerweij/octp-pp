@@ -21,7 +21,7 @@ from scipy.optimize import fsolve
 from octp_pp import _octp_pp as _core  # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
-    from octp_pp import PP_OCTP  # noqa: F401
+    from octp_pp import PP_OCTP  # ruff: ignore[unused-import]
 
 # ─── constants ────────────────────────────────────────────────────────────────
 
@@ -235,8 +235,8 @@ def dewane_conductivity(
     """Dewane segmented polynomial conductivity model (S/m).
 
     JSON layout expected under ``data[SALT][temperature_C]``:
-    ``"concentration_limits"`` — 5 floats defining 4 molarity segments;
-    ``"fits"`` — list of 4 dicts with keys L0, S, e, A, B, C, D, E, F, G.
+    ``"concentration_limits"`` — N floats defining (N-1) molarity segments;
+    ``"fits"`` — list of (N-1) dicts with keys L0, S, e, A, B, C, D, E, F, G.
     """
     key = salt_name.upper()
     if key not in MOLECULAR_WEIGHTS:
@@ -247,19 +247,28 @@ def dewane_conductivity(
     
     if density_function is None:
         density_function = statepoint_Laliberte
+    
+    temperature_c = round(temperature - 273.15)
+    if type(temperature) in (float, int, np.floating, np.integer):
+        temperature = temperature*np.ones_like(molality, dtype=float)
+    
+    if len(temperature) != len(molality):
+        raise ValueError(
+            f"Temperature and molality arrays must have the same length. "
+            f"Got {len(temperature)} and {len(molality)}."
+        )
+    
+    molality_array = np.atleast_1d(np.asarray(molality, dtype=float))
+    _, molarity = density_function(temperature, molality_array, salt_name, str(file_density))  # type: ignore[arg-type]
 
     with open(str(file_dewane)) as f:
         data = json.load(f)
 
-    temperature_c = round(temperature - 273.15)
     seg_data = data[salt_name.upper()][f"{temperature_c}"]
-    limits = list(seg_data["concentration_limits"])  # 5 floats
+    limits = list(seg_data["concentration_limits"])
 
     _KEY_ORDER = ("L0", "S", "e", "A", "B", "C", "D", "E", "F", "G")
     coefficients = [float(seg[k]) for seg in seg_data["fits"] for k in _KEY_ORDER]
-
-    molality_array = np.atleast_1d(np.asarray(molality, dtype=float))
-    _, molarity = density_function(np.array([temperature]), molality_array, salt_name, str(file_density))  # type: ignore[arg-type]
     return np.asarray(_core.dewane_eval(molarity.tolist(), limits, coefficients))
 
 

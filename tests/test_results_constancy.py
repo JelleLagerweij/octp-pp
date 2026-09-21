@@ -1,8 +1,9 @@
 """System test: Verify postprocessed results file remains constant."""
 from __future__ import annotations
 
-import numpy as np
 import pathlib
+
+import numpy as np
 import pandas as pd
 
 
@@ -22,7 +23,7 @@ def test_postprocessed_csv_unchanged() -> None:
     missing_in_ref: set[str] = test_cols - ref_cols
     
     if missing_in_test or missing_in_ref:
-        error_msg: str = f"Column mismatch between test and reference:\n"
+        error_msg: str = "Column mismatch between test and reference:\n"
         if missing_in_test:
             error_msg += f"  Missing in test (present in reference): {sorted(missing_in_test)}\n"
         if missing_in_ref:
