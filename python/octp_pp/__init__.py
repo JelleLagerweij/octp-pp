@@ -627,6 +627,14 @@ class PP_OCTP:
     ) -> None:
         """Compute the coordination number for each group around *solvent*.
         
+        Also creates and stores a DataFrame with RDF and coordination data for all pairs.
+        The DataFrame is stored as self.rdf_df with columns:
+        - r: Radius in Angstroms
+        - g(r)_m {pair}: Mean RDF for each pair
+        - g(r)_e {pair}: Std RDF for each pair
+        - coor_m {pair}: Mean coordination number for solvent pairs
+        - coor_e {pair}: Std coordination number for solvent pairs
+        
         Parameters
         ----------
         solvent : str
@@ -653,6 +661,47 @@ class PP_OCTP:
 
         if solvent not in self.groups:
             raise ValueError(f"Solvent '{solvent}' not in groups: {self.groups}")
+
+        # Collect all unique pairs from RDF data and verify radius consistency
+        all_pairs = set()
+        all_radii = []
+        
+        for k in range(len(self.f_file)):
+            data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
+            radius = np.array(data["Radius"])
+            all_radii.append(radius)
+            
+            # Find all rdf columns
+            for key in data:
+                if key.startswith("rdf__"):
+                    parts = key.split("__")
+                    if len(parts) == 2 and parts[0] == "rdf":
+                        pair_parts = parts[1].split("_")
+                        if len(pair_parts) == 2:
+                            pair = f"{pair_parts[0]}-{pair_parts[1]}"
+                            all_pairs.add(pair)
+        
+        # Verify all radii are equal
+        for i, radius in enumerate(all_radii[1:], 1):
+            if not np.allclose(radius, all_radii[0]):
+                warnings.warn(f"Radius values differ between run 0 and run {i}. Interpolating other runs to match run 0 coordinates.")
+        
+        # Use first run's radius as reference
+        radius_common = all_radii[0]
+        
+        # Interpolate radius grid if requested
+        if interpolate_spline is not None and interpolate_spline > 1 and len(radius_common) > 1:
+            n_new = (len(radius_common) - 1) * interpolate_spline + 1
+            radius_common = np.linspace(radius_common[0], radius_common[-1], n_new)
+        
+        # Initialize data storage for all pairs
+        rdf_values_dict = {}
+        coord_values_dict = {}
+        
+        for pair in all_pairs:
+            rdf_values_dict[pair] = []
+            coord_values_dict[pair] = []
+
 
         for i, group in enumerate(self.groups):
             figure_name = f"RDF {group}-{solvent}"
@@ -766,6 +815,93 @@ class PP_OCTP:
                 fig.update_yaxes(range=[0, None], secondary_y=False)
                 fig.update_yaxes(range=[0, round(2.5*value_rep[0])], secondary_y=True)
                 self._show(figure_name)
+
+        # After processing all groups, collect data for all pairs
+        # We need to re-read the data to collect all pairs
+        for k in range(len(self.f_file)):
+            data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
+            radius_orig = np.array(data["Radius"])
+            
+            for pair in all_pairs:
+                group1, group2 = pair.split("-")
+                
+                # Try both orderings
+                key = f"rdf__{group1}_{group2}"
+                alt = f"rdf__{group2}_{group1}"
+                
+                if key in data:
+                    radial_distribution_orig = np.array(data[key])
+                elif alt in data:
+                    radial_distribution_orig = np.array(data[alt])
+                else:
+                    radial_distribution_orig = np.zeros_like(radius_orig)
+                
+                # Always interpolate to common radius grid for consistency
+                if len(radius_common) != len(radius_orig) or interpolate_spline is not None:
+                    if interpolate_spline is not None and interpolate_spline > 1 and len(radius_orig) > 1:
+                        akima = Akima1DInterpolator(radius_orig, radial_distribution_orig)
+                        radial_distribution = akima(radius_common)
+                        
+                        positive_idx = np.flatnonzero(radial_distribution_orig > min_value)
+                        if positive_idx.size > 0:
+                            first_positive_x = radius_orig[positive_idx[0]]
+                            below_mask = radius_common < first_positive_x
+                            if np.any(below_mask):
+                                y_lin = np.interp(radius_common[below_mask], radius_orig, radial_distribution_orig)
+                                radial_distribution[below_mask] = y_lin
+                    else:
+                        radial_distribution = np.interp(radius_common, radius_orig, radial_distribution_orig, left=0.0, right=0.0)
+                else:
+                    # Same length but potentially different radius values - still interpolate
+                    radial_distribution = np.interp(radius_common, radius_orig, radial_distribution_orig, left=0.0, right=0.0)
+                
+                rdf_values_dict[pair].append(radial_distribution)
+                
+                # Calculate coordination number for solvent pairs
+                if solvent in [group1, group2]:
+                    solvent_group = group1 if group1 == solvent else group2
+                    number_density = self.N_per_group[self.groups.index(solvent_group)] / (self.volume[k] * 1e30)
+                    
+                    coord_run = 4.0 * np.pi * number_density * inter.cumulative_trapezoid(
+                        radius_common ** 2 * radial_distribution, x=radius_common, initial=0.0
+                    )
+                    coord_values_dict[pair].append(coord_run)
+                else:
+                    coord_values_dict[pair].append(np.zeros_like(radius_common))
+        
+        # Build RDF DataFrame with all pairs
+        # Calculate mean and std for RDF
+        rdf_mean_dict = {}
+        rdf_std_dict = {}
+        for pair in all_pairs:
+            rdf_values = np.array(rdf_values_dict[pair])
+            rdf_mean_dict[pair] = np.mean(rdf_values, axis=0)
+            rdf_std_dict[pair] = np.std(rdf_values, axis=0)
+        
+        # Calculate mean and std for coordination numbers
+        coord_mean_dict = {}
+        coord_std_dict = {}
+        for pair in all_pairs:
+            coord_values = np.array(coord_values_dict[pair])
+            coord_mean_dict[pair] = np.mean(coord_values, axis=0)
+            coord_std_dict[pair] = np.std(coord_values, axis=0)
+        
+        # Build the DataFrame
+        df = pd.DataFrame()
+        df["r"] = radius_common
+        
+        for pair in sorted(all_pairs):
+            df[f"g(r)_m {pair}"] = rdf_mean_dict[pair]
+            df[f"g(r)_e {pair}"] = rdf_std_dict[pair]
+        
+        for pair in sorted(all_pairs):
+            if solvent in pair:
+                df[f"coor_m {pair}"] = coord_mean_dict[pair]
+                df[f"coor_e {pair}"] = coord_std_dict[pair]
+        
+        # Store the DataFrame
+        self.rdf_df = df
+
 
     def bond_angles(
         self,

@@ -48,7 +48,16 @@ def test_full_workflow(mixture):
     mixture.onsager_coeff(min_displacement=0.0)
     mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='direct')
     mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='nernst-einstein-YH')
-    mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
+    # coord_number will warn about radius differences and interpolation
+    # These warnings are expected when box sizes differ slightly between runs
+    import warnings
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
+        # Verify we got the expected warnings about radius interpolation
+        radius_warnings = [warning for warning in w if "Interpolating other runs to match run 0 coordinates" in str(warning.message)]
+        # We expect at least one warning since box sizes typically vary slightly between runs
+        assert len(radius_warnings) > 0, "Expected warnings about radius interpolation"
     mixture.bond_angles()
     assert hasattr(mixture, 'results') and len(mixture.results) > 0
     import tempfile
