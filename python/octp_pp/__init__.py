@@ -635,6 +635,9 @@ class PP_OCTP:
         - coor_m {pair}: Mean coordination number for solvent pairs
         - coor_e {pair}: Std coordination number for solvent pairs
         
+        Note: Interpolation is used even on the same number of points for addressing
+        small differences in total box dimensions.
+        
         Parameters
         ----------
         solvent : str
@@ -680,11 +683,6 @@ class PP_OCTP:
                         if len(pair_parts) == 2:
                             pair = f"{pair_parts[0]}-{pair_parts[1]}"
                             all_pairs.add(pair)
-        
-        # Verify all radii are equal
-        for i, radius in enumerate(all_radii[1:], 1):
-            if not np.allclose(radius, all_radii[0]):
-                warnings.warn(f"Radius values differ between run 0 and run {i}. Interpolating other runs to match run 0 coordinates.")
         
         # Use first run's radius as reference
         radius_common = all_radii[0]
@@ -891,13 +889,13 @@ class PP_OCTP:
         df["r"] = radius_common
         
         for pair in sorted(all_pairs):
-            df[f"g(r)_m {pair}"] = rdf_mean_dict[pair]
-            df[f"g(r)_e {pair}"] = rdf_std_dict[pair]
+            df[f"g(r)_m_{pair}"] = rdf_mean_dict[pair]
+            df[f"g(r)_e_{pair}"] = rdf_std_dict[pair]
         
         for pair in sorted(all_pairs):
             if solvent in pair:
-                df[f"coor_m {pair}"] = coord_mean_dict[pair]
-                df[f"coor_e {pair}"] = coord_std_dict[pair]
+                df[f"coor_m_{pair}"] = coord_mean_dict[pair]
+                df[f"coor_e_{pair}"] = coord_std_dict[pair]
         
         # Store the DataFrame
         self.rdf_df = df
