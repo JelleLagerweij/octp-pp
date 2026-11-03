@@ -7,13 +7,28 @@ on:
     branches: [ '**' ]
 
 jobs:
+  python-versions:
+    name: Resolve Python versions
+    runs-on: ubuntu-latest
+    outputs:
+      previous: ${{ steps.v.outputs.previous }}
+    steps:
+      # latest stable minor minus one: dependencies (e.g. h5py) lag new Python releases
+      - id: v
+        shell: bash  # enables pipefail, so a failed download fails the job
+        run: |
+          previous=$(curl -sSf https://raw.githubusercontent.com/actions/python-versions/main/versions-manifest.json \
+            | jq -r '[.[] | select(.stable) | .version | split(".")[1] | tonumber] | max - 1 | "3.\(.)"')
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build wheels
+    needs: python-versions
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.x"]  # 3.x = latest stable Python 3
+        python-version: ["3.9", "${{ needs.python-versions.outputs.previous }}"]
         exclude:
           # setup-python has no 3.9 build for Ubuntu 26.04 (ubuntu-latest)
           - os: ubuntu-latest
