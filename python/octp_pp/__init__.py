@@ -1470,9 +1470,9 @@ def biassed_random_walk(
 
     if molality_scn <= 0.0:
         df_exp = pd.read_excel(str(exp_data_file), sheet_name="Conductivity_Single_Component")
-        experimental_molality_oh = pd.to_numeric(df_exp.iloc[6:15, 30], errors="coerce")
-        experimental_conductivity = df_exp.iloc[6:15, 32]
-        experimental_conductivity_unc = df_exp.iloc[6:15, 33]
+        experimental_molality_oh = pd.to_numeric(df_exp.iloc[6:16, 30], errors="coerce")
+        experimental_conductivity = df_exp.iloc[6:16, 32]
+        experimental_conductivity_unc = df_exp.iloc[6:16, 33]
 
         molality_oh_value = float(molality_oh)
         mask = (
