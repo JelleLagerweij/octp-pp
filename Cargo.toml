@@ -1,6 +1,6 @@
 [package]
 name = "octp-pp"
-version = "0.2.7"
+version = "0.2.6"
 edition = "2024"
 
 [lib]
