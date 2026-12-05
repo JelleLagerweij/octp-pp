@@ -34,7 +34,6 @@
 !*.yaml
 !*.xml
 !*.dat
-!*.xvg
 !*.csv
 !*.out
 !*RESTART*

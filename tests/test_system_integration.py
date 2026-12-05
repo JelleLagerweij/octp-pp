@@ -37,8 +37,7 @@ def test_full_workflow(mixture):
         bond_angle='npt_prod_angle.dat', log='log.lammps'
     )
     mixture.changefit(margin=0.1, min_window=12, max_window=45, max_error=0.08)
-    with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
-        mixture.check_successful(minimum_duration_ns=50)
+    mixture.check_successful(minimum_duration_ns=50)
     with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
         mixture.mandatory_properties()
 
