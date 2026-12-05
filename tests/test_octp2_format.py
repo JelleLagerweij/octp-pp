@@ -198,3 +198,39 @@ def test_time_filter_uses_native_time_units():
     assert not np.allclose(smoothed_fs, values)                      # 1 ps = 100 samples
     assert np.allclose(lmp._time_filter(t_fs, values, 0.005), values)  # window < sample spacing
     assert np.allclose(lmp._time_filter(t_fs, values, None), values)
+
+
+def test_structured_units_header_and_soret(tmp_path):
+    """Machine-readable #UNITS/#ENGINE/#PROPERTY headers and soret() work without prose notes."""
+    run = tmp_path / "run_1"
+    run.mkdir()
+    (run / "nvt_prod.dat").write_text(
+        "# thermo\n# TimeStep c_T\n0 300.0\n10 300.0\n"
+    )
+    rows = "\n".join(f"{t} {2.0 * t} {-2.0 * t}" for t in range(1, 21))
+    (run / "soret.dat").write_text(
+        "#OCTP_VERSION: 2.0.0\n"
+        "#ENGINE: lammps\n"
+        "#PROPERTY: soret\n"
+        "#UNITS: real\n"
+        "#TIME_UNIT: fs\n"
+        "#MSD_UNIT: K/Angstrom\n"
+        "#MEAN_VOLUME_NM3: 20.0\n"
+        "#SPECIES_MOLECULES: A=100 B=100\n"
+        "#Time\tMSD__A_q\tMSD__B_q\n"
+        + rows + "\n"
+    )
+    header = octp.read_octp2_header(run / "soret.dat")
+    assert header["meta"]["ENGINE"] == "lammps"
+    assert header["meta"]["PROPERTY"] == "soret"
+    assert octp.header_unit_system(header) == "real"
+
+    pp = octp.PP_OCTP(tmp_path, ["run_1"], groups=["A", "B"])
+    pp.changefit(min_window=5, max_window=15, max_error=0.05, margin=0.0)
+    pp.soret()
+    assert pp.units_name == "real"
+    assert pp.volume[0] == pytest.approx(20.0e-27, rel=1e-9)
+    # slope = 2.0 K/(A*fs) = 2.0 / (1e-10 * 1e-15) = 2e25 K/(m*s)
+    assert pp.results["Soret L_Aq/[K/(m*s)]"][0] == pytest.approx(2.0e25, rel=1e-6)
+    assert pp.results["Soret L_Bq/[K/(m*s)]"][0] == pytest.approx(-2.0e25, rel=1e-6)
+

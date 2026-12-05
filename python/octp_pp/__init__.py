@@ -43,9 +43,14 @@ warnings.filterwarnings(
 # OCTP 2.0 (LAMMPS ordern/* fixes and the GROMACS Order-n module) writes
 #   #TITLE: ...                       (optional)
 #   #OCTP_VERSION: 2.0.0              (output format version)
-#   #NOTE: / #WARNING: ...            (units, normalisation, SI conversion factor)
-#   #KEY: value                       (LAMMPS_UNITS, MEAN_VOLUME_NM3, SPECIES_MOLECULES,
-#                                      MEAN_PRESSURE_BAR, MSD_DIVIDED_BY, ...)
+#   #ENGINE: lammps | gromacs
+#   #PROPERTY: diffusivity | onsager | viscosity | electrical_conductivity | thermal_conductivity | soret
+#   #UNITS: real | metal | ... | gromacs
+#   #TIME_UNIT: fs | ps | ...
+#   #MSD_UNIT: Angstrom^2 | nm^2 | ...
+#   #KEY: value                       (MEAN_VOLUME_NM3, SPECIES_MOLECULES, MEAN_PRESSURE_BAR,
+#                                      MSD_DIVIDED_BY, ELEC_CHARGES, ...)
+#   #WARNING: / #NOTE: ...            (units, normalisation, SI conversion factor)
 #   #Time ...                         (column header)
 # Files without #OCTP_VERSION and without a unit system in the header are OCTP 1.x LAMMPS
 # output; this version rejects them with an OCTPFormatError pointing to octp-pp 0.2.7.
@@ -138,9 +143,11 @@ def _legacy_error(path: str | Path) -> OCTPFormatError:
 
 def header_unit_system(header: dict) -> str | None:
     """Unit system stated by an OCTP 2.0 header, or ``None`` (OCTP 1.x file)."""
+    if "UNITS" in header["meta"]:
+        return header["meta"]["UNITS"].split()[0].lower()
     if "LAMMPS_UNITS" in header["meta"]:
         return header["meta"]["LAMMPS_UNITS"].split()[0].lower()
-    for note in header["notes"]:  # GROMACS module: "Time is in ps ... nm^2" notes
+    for note in header["notes"]:  # legacy pre-UNITS GROMACS header fallback
         if note.startswith("NOTE: Time is in ps"):
             return "gromacs"
     return None
@@ -277,6 +284,7 @@ class PP_OCTP:
         diff_onsager: str | Path | None = "onsagercoefficient.dat",
         viscosity: str | Path | None = "viscosity.dat",
         thermal_conductivity: str | Path | None = "thermconductivity.dat",
+        soret: str | Path | None = "soret.dat",
         electrical_conductivity: str | Path | None = "electricalconductivity.dat",
         rdf: str | Path | None = "rdf.dat",
         bond_angle: str | Path | None = "bond_angle.dat",
@@ -297,6 +305,7 @@ class PP_OCTP:
         self.f_DO = Path(diff_onsager if diff_onsager is not None else "onsagercoefficient.dat")
         self.f_visc = Path(viscosity if viscosity is not None else "viscosity.dat")
         self.f_conT = Path(thermal_conductivity if thermal_conductivity is not None else "thermconductivity.dat")
+        self.f_soret = Path(soret if soret is not None else "soret.dat")
         self.f_econd = Path(electrical_conductivity if electrical_conductivity is not None
                             else "electricalconductivity.dat")
         self.f_rdf = Path(rdf if rdf is not None else "rdf.dat")
@@ -415,11 +424,12 @@ class PP_OCTP:
 
     def _octp_files(self, i: int) -> list[Path]:
         """Existing OCTP MSD output files of run *i*."""
-        names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT, self.f_econd)
+        names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT, self.f_soret, self.f_econd)
         return [self.f_file[i] / n for n in names if (self.f_file[i] / n).is_file()]
 
     def _header_species_counts(self, i: int) -> dict:
-        for path in (self.f_file[i] / self.f_Ds, self.f_file[i] / self.f_DO):
+        for path in (self.f_file[i] / self.f_Ds, self.f_file[i] / self.f_DO,
+                     self.f_file[i] / self.f_soret):
             if path.is_file():
                 counts = _species_counts(read_octp2_header(path)["meta"])
                 if counts:
@@ -1236,7 +1246,7 @@ class PP_OCTP:
                      Jamali et al. 2019 https://doi.org/10.1021/acs.jcim.8b00939
                      all2 uses the method taken from:
                      Franco & Firoozabadi 2023 https://doi.org/10.1021/acs.jpcb.3c04994
-            min_displacement: Minimum displacement threshold (in meters) for MSD filtering.
+            min_displacement: Minimum root-MSD threshold in native file units for MSD filtering.
                      MSD values below min_displacement^2 are ignored in the fitting procedure.
                      If fitting fails with this value, it will retry with min_displacement=0.0.
                      Default: 0.0 (no filtering).
@@ -1314,7 +1324,7 @@ class PP_OCTP:
         plotting : bool
             Whether to generate plots. Default is False.
         min_displacement : float
-            Minimum displacement threshold (in meters) for MSD filtering.
+            Minimum root-MSD threshold in native file units for MSD filtering.
             MSD values below min_displacement^2 are ignored in the fitting procedure.
             If fitting fails with this value, it will retry with min_displacement=0.0.
             Default: 0.0 (no filtering).
@@ -1357,13 +1367,68 @@ class PP_OCTP:
             fig.update_layout(
                 title="thermal conductivity",
                 xaxis_title=f"time ({self.units['time_label']})",
-                yaxis_title="MSD heat flux fluctuations (W·fs/m/K)",
+                yaxis_title=f"MSD heat flux fluctuations (W·{self.units['time_label']}/m/K)",
                 xaxis_type="log",
                 yaxis_type="log",
             )
             self._show("thermal conductivity")
 
         self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(thermal_conductivity)
+
+    def soret(
+        self,
+        convective: bool = False,
+        min_displacement: float = 0.0,
+        plotting: bool = False,
+        print_per_run: bool = False,
+    ) -> None:
+        """Compute unprimed heat-mass Onsager coefficients L_iq (K/(m·s)) from ``soret.dat``."""
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        prefix = "MSDconvect__" if convective else "MSD__"
+        for group in self.groups:
+            l_iq = np.zeros(len(self.f_file))
+            for i in range(len(self.f_file)):
+                path = self.f_file[i] / self.f_soret
+                file_units = self._file_units(read_octp2_header(path))
+                data = _core.parse_octp_file(str(path))
+                time = np.array(data["Time"])
+                msd_iq = np.array(data[f"{prefix}{group}_q"])
+                slope, time_fit, fit = self.diff_calculator(
+                    time, msd_iq, min_displacement=min_displacement
+                )
+                factor = (1.0 if file_units["reduced"]
+                          else 1.0 / (file_units["length_m"] * file_units["time_s"]))
+                l_iq[i] = slope * factor
+
+                if print_per_run:
+                    print(f"Soret L_{group}q in run {self.f_runs[i]}: {l_iq[i]:.6e} K/(m*s)")
+
+                if self.plotting or plotting:
+                    fig_name = f"Soret {group}"
+                    fig = self._get_fig(fig_name)
+                    fig.add_trace(go.Scatter(
+                        x=time, y=np.abs(msd_iq), mode="markers", name=self.f_runs[i],
+                        marker={"color": _color(i), "size": 4},
+                    ))
+                    fig.add_trace(go.Scatter(
+                        x=time_fit, y=np.abs(fit), mode="lines", showlegend=False,
+                        line={"color": _color(i), "dash": "dot"},
+                    ))
+
+            if self.plotting or plotting:
+                fig_name = f"Soret {group}"
+                fig = self._get_fig(fig_name)
+                fig.update_layout(
+                    title=fig_name,
+                    xaxis_title=f"time ({self.units['time_label']})",
+                    yaxis_title=f"|MSD_{group}_q| (K/{self.units['length_label']})",
+                    xaxis_type="log", yaxis_type="log",
+                )
+                self._show(fig_name)
+
+            self.results[f"Soret L_{group}q/[K/(m*s)]"] = self.repacking_results(l_iq)
 
     def self_diffusivity(
         self,
@@ -1439,7 +1504,7 @@ class PP_OCTP:
                 fig.update_layout(
                     title=fig_name,
                     xaxis_title=f"time ({self.units['time_label']})",
-                    yaxis_title=f"msd {group} (Å²)",
+                    yaxis_title=f"msd {group} ({self.units['length_label']}^2)",
                     xaxis_type="log",
                     yaxis_type="log",
                 )
@@ -1530,7 +1595,7 @@ class PP_OCTP:
                     fig.update_layout(
                         title=fig_name,
                         xaxis_title=f"time ({self.units['time_label']})",
-                        yaxis_title=f"msd {group1} {group2} (Å²)",
+                        yaxis_title=f"msd {group1} {group2} ({self.units['length_label']}^2)",
                         xaxis_type="log",
                         yaxis_type="log",
                     )
@@ -1663,6 +1728,7 @@ class PP_OCTP:
 
     def electrical_conductivity(
         self,
+        min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
@@ -1696,7 +1762,9 @@ class PP_OCTP:
             data = _core.parse_octp_file(str(path))
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            slope, time_fit, fit = self.diff_calculator(time, msd_all)
+            slope, time_fit, fit = self.diff_calculator(
+                time, msd_all, min_displacement=min_displacement
+            )
             volume_native = self.volume[i] / file_units["volume_m3"]
             conductivity[i] = (slope * file_units["electrical_conductivity"]
                                / (volume_native * self.temperature[i]))

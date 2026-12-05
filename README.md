@@ -77,17 +77,18 @@ mixture.store()   # writes postprocessed.csv next to the data folder
 
 ## OCTP 2.0 output files (LAMMPS `ordern/*` fixes and GROMACS)
 
-OCTP 2.0 output files carry a self-describing header (`#OCTP_VERSION:`, `#NOTE:` lines with units and
-SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
-`#MEAN_VOLUME_NM3` and `#MSD_DIVIDED_BY`). `PP_OCTP` detects this automatically:
+OCTP 2.0 output files carry a machine-readable header (`#OCTP_VERSION:`, `#ENGINE:`, `#PROPERTY:`,
+`#UNITS:`, `#TIME_UNIT:`, `#MSD_UNIT:`, `#MEAN_VOLUME_NM3:`, `#SPECIES_MOLECULES:`,
+`#MSD_DIVIDED_BY:`, `#MEAN_PRESSURE_BAR:`, `#ELEC_CHARGES:`, then `#WARNING:`/`#NOTE:` lines).
+`PP_OCTP` detects this automatically:
 
 - **Normalisation** — diffusion and Onsager MSDs that are already divided by the number of
   molecules (`#MSD_DIVIDED_BY: N_i` / `N_total`) are not divided again.
 - **Molecule counts** — `N_i` (and `N_tot`) come from `#SPECIES_MOLECULES` (molecules per
   species) instead of the atom count of the group in the LAMMPS log; used by
   `cond_NE`, `cond_Ons` and `biassed_random_walk` as well.
-- **Units** — the unit system is read from the header (`#LAMMPS_UNITS`, GROMACS notes).
-- **Volume** — taken from `#MEAN_VOLUME_NM3` when no `volume.dat` is present.
+- **Units** — the unit system is read from `#UNITS:` (falling back to `#LAMMPS_UNITS:` / GROMACS notes).
+- **Volume** — taken from `#MEAN_VOLUME_NM3:` when no `volume.dat` is present.
 
 Thermo data (temperature, pressure, energies, density) comes from the simulation code's
 own output, one file per phase (`thermo_prop_npt/nvt/nve`): LAMMPS `fix ave/time` files
