@@ -14,13 +14,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.9", "3.x"]  # 3.x = latest stable Python 3
-        exclude:
-          # setup-python has no 3.9 build for Ubuntu 26.04 (ubuntu-latest)
-          - os: ubuntu-latest
-            python-version: "3.9"
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
     steps:
       - uses: actions/checkout@v4
 
