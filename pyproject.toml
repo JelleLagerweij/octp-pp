@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "octp-pp"
-version = "0.0.0"  # untagged OCTP 2.0 development branch: set the release version (0.3.0 or 1.0.0) before tagging
+version = "0.2.7"
 requires-python = ">=3.9"
 description = "Post-processing toolkit for OCTP LAMMPS molecular-dynamics output"
 readme = "README.md"
