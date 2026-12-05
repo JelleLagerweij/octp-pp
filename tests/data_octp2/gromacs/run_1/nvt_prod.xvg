@@ -1,0 +1,39 @@
+# This file was created Sat Dec  5 14:13:07 2026
+# Created by:
+#                    :-) GROMACS - gmx energy, 2028.0-dev (-:
+# 
+# Executable:   /home/jelle/software/lammps/lammps/gromacs/build-cpu/bin/gmx
+# Data prefix:  /home/jelle/software/lammps/lammps/gromacs (source tree)
+# Working dir:  /tmp/claude-1000/-home-jelle-software-lammps-lammps/bbe27b8c-8f34-421d-a8b9-0102d5e057c3/scratchpad/gmxtest/nvt
+# Command line:
+#   gmx energy -f ener.edr -o nvt_prod.xvg
+# gmx energy is part of G R O M A C S:
+#
+# Green Red Orange Magenta Azure Cyan Skyblue
+#
+@    title "GROMACS Energies"
+@    xaxis  label "Time (ps)"
+@    yaxis  label "(kJ/mol), (K), (bar)"
+@TYPE xy
+@ view 0.15, 0.15, 0.75, 0.85
+@ legend on
+@ legend box on
+@ legend loctype view
+@ legend 0.78, 0.8
+@ legend length 2
+@ s0 legend "Potential"
+@ s1 legend "Total Energy"
+@ s2 legend "Conserved En."
+@ s3 legend "Temperature"
+@ s4 legend "Pressure"
+    0.000000  -26686.943359  -23734.261719  -23734.261719  299.305573  -726.307922
+    0.200000  -26843.490234  -23735.445312  -23735.843750  315.054199  188.932068
+    0.400000  -26587.326172  -23609.185547  -23736.585938  301.886169  -60.403149
+    0.600000  -26835.722656  -23708.144531  -23736.349609  317.034332  -357.851562
+    0.800000  -26764.744141  -23783.343750  -23734.564453  302.216553  -691.007324
+    1.000000  -26665.072266  -23789.988281  -23734.828125  291.439606  -568.224426
+    1.200000  -26799.933594  -23858.714844  -23734.839844  298.143646  369.713043
+    1.400000  -26721.986328  -23942.716797  -23735.060547  281.727234  -878.766602
+    1.600000  -26908.599609  -23999.523438  -23733.595703  294.885437  702.228516
+    1.800000  -26857.130859  -23982.968750  -23734.171875  291.346069  -628.994629
+    2.000000  -26816.013672  -23929.429688  -23734.927734  292.605438  -1033.786255

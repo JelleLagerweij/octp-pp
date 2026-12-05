@@ -63,9 +63,11 @@ mixture.onsager_coeff()
 mixture.coord_number(solvent="wat", interpolate_spline=3)  # RDF with interpolation
 mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
 
-# Conductivity
-mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
-mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
+# Conductivity: from the OCTP dipole MSD file (electricalconductivity.dat) ...
+mixture.electrical_conductivity()
+# ... or from the Onsager coefficients / self-diffusivities
+mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
+mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
 
 # BRW correction (requires experimental Excel file)
 octp.biassed_random_walk(mixture, "Experiments_total.xlsx")
@@ -87,7 +89,17 @@ SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
 - **Units** — the unit system is read from the header (`#LAMMPS_UNITS`, GROMACS notes).
 - **Volume** — taken from `#MEAN_VOLUME_NM3` when no `volume.dat` is present.
 
-The temperature still comes from the thermo file (`thermo_prop`, column `c_T`).
+Thermo data (temperature, pressure, energies, density) comes from the simulation code's
+own output, one file per phase (`thermo_prop_npt/nvt/nve`): LAMMPS `fix ave/time` files
+(default `<ensemble>_prod.dat`, columns `c_T`, `c_P`, `v_TotEn`, `v_PotEn`) or, for GROMACS
+output, `gmx energy` files (default `<ensemble>_prod.xvg`, terms Temperature, Pressure,
+Total Energy, Potential, Density; also available under the LAMMPS-style names). For
+example, after the GROMACS production run:
+
+```bash
+printf "Temperature\nPressure\nPotential\nTotal-Energy\nConserved-En.\nVolume\nDensity\n\n" \
+    | gmx energy -f nvt_prod.edr -o nvt_prod.xvg
+```
 **OCTP 1.x output is not supported by this version.** Every OCTP 2.0 file starts with
 `#OCTP_VERSION: 2.0.0`; files without it (and without an OCTP 2.0 unit header) raise an
 `OCTPFormatError` explaining that OCTP 1.x LAMMPS output needs octp-pp 0.2.7
@@ -172,8 +184,10 @@ print(hf.DELTA_HOP)
 | `onsager_coeff(box_size_check, ...)` | Onsager cross-coefficients (m²/s) |
 | `coord_number(solvent, interpolate_spline, ...)` | Coordination number from RDF with interpolation |
 | `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
-| `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties with time-based filtering |
-| `electrical_conductivity(ion_names, ion_charges, method, ...)` | Electrical conductivity (S/m) with Nernst-Einstein or direct methods |
+| `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties (LAMMPS fix ave/time or GROMACS .xvg) with time-based filtering |
+| `pressure / tot_energy / pot_energy(ensemble="nvt", ...)` | Mean pressure / total / potential energy of the NPT, NVT or NVE phase (e.g. NVE energy conservation) |
+| `electrical_conductivity(plotting, print_per_run)` | Electrical conductivity (S/m) from the OCTP dipole MSD file (`electricalconductivity.dat`) |
+| `electrical_conductivity_from_onsager(ion_names, ion_charges, method)` | Electrical conductivity (S/m) from Onsager coefficients ("direct") or self-diffusivities (Nernst-Einstein) |
 | `store(location, name, for_excel)` | Save `results` DataFrame to CSV / Excel |
 
 All optional methods call `mandatory_properties()` automatically if it has not yet been run.

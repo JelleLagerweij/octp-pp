@@ -99,6 +99,74 @@ fn parse_octp_file(py: Python, path: &str) -> PyResult<Py<PyDict>> {
     Ok(dict.into())
 }
 
+/// Parse a GROMACS `.xvg` file (e.g. written by `gmx energy`).
+///
+/// Lines starting with `#` are comments; the first data column is stored as `"Time"`,
+/// and `@ sN legend "Temperature"` lines name the data columns (unnamed columns become
+/// `col<N>`). Returns a Python dict mapping column name to list[float].
+#[pyfunction]
+fn parse_xvg(py: Python, path: &str) -> PyResult<Py<PyDict>> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{path}: {e}")))?;
+
+    let mut legends: Vec<(usize, String)> = Vec::new();
+    let mut columns: Vec<Vec<f64>> = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('@') {
+            // e.g. `@ s0 legend "Temperature"`
+            if let Some(series) = rest.trim().strip_prefix('s') {
+                let mut it = series.splitn(2, char::is_whitespace);
+                if let (Some(idx), Some(tail)) = (it.next(), it.next())
+                    && let (Ok(i), Some(name)) =
+                        (idx.parse::<usize>(), tail.trim().strip_prefix("legend"))
+                {
+                    legends.push((i, name.trim().trim_matches('"').to_string()));
+                }
+            }
+            continue;
+        }
+        let Ok(vals) = line
+            .split_whitespace()
+            .map(str::parse::<f64>)
+            .collect::<Result<Vec<f64>, _>>()
+        else {
+            continue;
+        };
+        if columns.is_empty() {
+            columns = vec![Vec::new(); vals.len()];
+        }
+        if vals.len() != columns.len() {
+            continue;
+        }
+        for (c, v) in columns.iter_mut().zip(vals) {
+            c.push(v);
+        }
+    }
+    if columns.is_empty() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "{path}: no data rows found"
+        )));
+    }
+
+    let dict = PyDict::new(py);
+    for (j, col) in columns.into_iter().enumerate() {
+        let name = if j == 0 {
+            "Time".to_string()
+        } else {
+            legends
+                .iter()
+                .find(|(i, _)| *i == j - 1)
+                .map_or_else(|| format!("col{j}"), |(_, n)| n.clone())
+        };
+        dict.set_item(name, col)?;
+    }
+    Ok(dict.unbind())
+}
+
 /// Parse a thermodynamic properties file (e.g. `nvt_prod.dat`).
 ///
 /// Line 0 is a title comment and is skipped.
@@ -910,6 +978,7 @@ fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(units::unit_system, m)?)?;
     m.add_function(wrap_pyfunction!(units::read_unit_style, m)?)?;
     m.add_function(wrap_pyfunction!(parse_thermoprop, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_xvg, m)?)?;
     m.add_function(wrap_pyfunction!(parse_volume_density, m)?)?;
     m.add_function(wrap_pyfunction!(parse_bond_angle, m)?)?;
     m.add_function(wrap_pyfunction!(read_group_count, m)?)?;

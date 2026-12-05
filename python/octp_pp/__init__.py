@@ -270,27 +270,35 @@ class PP_OCTP:
         self,
         volume: str | Path | None = "volume.dat",
         density: str | Path | None = "density.dat",
-        thermo_prop_npt: str | Path | None = "npt_prod.dat",
-        thermo_prop_nvt: str | Path | None = "nvt_prod.dat",
-        thermo_prop_nve: str | Path | None = "nve_prod.dat",
+        thermo_prop_npt: str | Path | None = None,
+        thermo_prop_nvt: str | Path | None = None,
+        thermo_prop_nve: str | Path | None = None,
         diff_self: str | Path | None = "selfdiffusivity.dat",
         diff_onsager: str | Path | None = "onsagercoefficient.dat",
         viscosity: str | Path | None = "viscosity.dat",
         thermal_conductivity: str | Path | None = "thermconductivity.dat",
+        electrical_conductivity: str | Path | None = "electricalconductivity.dat",
         rdf: str | Path | None = "rdf.dat",
         bond_angle: str | Path | None = "bond_angle.dat",
         log: str | Path | None = "log.lammps",
     ) -> None:
-        """Set (or reset to default) the output-file names used by each method."""
+        """Set (or reset to default) the output-file names used by each method.
+
+        The thermo files (``thermo_prop_npt/nvt/nve``) default to ``<ensemble>_prod.dat``
+        (LAMMPS ``fix ave/time`` output) or, for GROMACS output, ``<ensemble>_prod.xvg``
+        (``gmx energy`` output); ``.xvg`` files are recognised by their extension.
+        """
         self.f_V = Path(volume if volume is not None else "volume.dat")
         self.f_density = Path(density if density is not None else "density.dat")
-        self.f_thermo_prop_npt = Path(thermo_prop_npt if thermo_prop_npt is not None else "npt_prod.dat")
-        self.f_thermo_prop_nvt = Path(thermo_prop_nvt if thermo_prop_nvt is not None else "nvt_prod.dat")
-        self.f_thermo_prop_nve = Path(thermo_prop_nve if thermo_prop_nve is not None else "nve_prod.dat")
+        self.f_thermo_prop_npt = Path(thermo_prop_npt) if thermo_prop_npt is not None else None
+        self.f_thermo_prop_nvt = Path(thermo_prop_nvt) if thermo_prop_nvt is not None else None
+        self.f_thermo_prop_nve = Path(thermo_prop_nve) if thermo_prop_nve is not None else None
         self.f_Ds = Path(diff_self if diff_self is not None else "selfdiffusivity.dat")
         self.f_DO = Path(diff_onsager if diff_onsager is not None else "onsagercoefficient.dat")
         self.f_visc = Path(viscosity if viscosity is not None else "viscosity.dat")
         self.f_conT = Path(thermal_conductivity if thermal_conductivity is not None else "thermconductivity.dat")
+        self.f_econd = Path(electrical_conductivity if electrical_conductivity is not None
+                            else "electricalconductivity.dat")
         self.f_rdf = Path(rdf if rdf is not None else "rdf.dat")
         self.f_bond_angle = Path(bond_angle if bond_angle is not None else "bond_angle.dat")
         self.f_log = Path(log if log is not None else "log.lammps")
@@ -323,11 +331,12 @@ class PP_OCTP:
 
     def check_successful(self, minimum_duration_ns: float) -> None:
         """Drop runs whose production phase is shorter than *minimum_duration_ns* ns."""
+        self._resolve_units()
         successful_runs = []
         for i, run in enumerate(self.f_runs):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
-            time = np.array(data["TimeStep"]) * self.dt
-            if time[-1] > minimum_duration_ns * 1e6:
+            data = self._parse_thermo(self._thermo_path(i, "nvt"))
+            time = np.array(data["time"])
+            if time[-1] * self.units["time_s"] > minimum_duration_ns * 1e-9:
                 successful_runs.append(run)
         print(len(successful_runs), "statistically successful runs for", self.f_folder)
         self.f_runs = successful_runs
@@ -354,13 +363,13 @@ class PP_OCTP:
         # Temperature
         temperature = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
+            data = self._parse_thermo(self._thermo_path(i, "nvt"))
             temperature_i = np.array(data["c_T"])
             temperature[i] = float(np.mean(temperature_i))
 
             if self.plotting or plotting:
                 plot_data = np.copy(temperature_i)
-                time = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["time"])
                 if filter_time is not None:
                     # Calculate actual time spacing between data points
                     if len(time) > 1:
@@ -368,9 +377,9 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt  # fallback to dt if only one data point
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time * 1000 > time_spacing:
+                    if filter_time * self._native_per_ps() > time_spacing:
                         # Convert filter_time (ps) to number of data points
-                        span = filter_time * 1000 / time_spacing
+                        span = filter_time * self._native_per_ps() / time_spacing
                         plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
                 fig = self._get_fig("temperature NVT")
                 fig.add_trace(go.Scatter(
@@ -416,7 +425,7 @@ class PP_OCTP:
 
     def _octp_files(self, i: int) -> list[Path]:
         """Existing OCTP MSD output files of run *i*."""
-        names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT)
+        names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT, self.f_econd)
         return [self.f_file[i] / n for n in names if (self.f_file[i] / n).is_file()]
 
     def _header_species_counts(self, i: int) -> dict:
@@ -468,6 +477,49 @@ class PP_OCTP:
         if self.units["reduced"]:
             warnings.warn("LAMMPS lj (reduced) units: results are reported in reduced units, "
                           "the SI unit labels of the result keys do not apply.")
+
+    def _thermo_path(self, i: int, ensemble: str = "nvt") -> Path:
+        """Thermo file of run *i*: explicit name, else ``<ensemble>_prod.xvg`` for GROMACS
+        output and ``<ensemble>_prod.dat`` (LAMMPS fix ave/time) otherwise."""
+        if ensemble not in ("npt", "nvt", "nve"):
+            raise ValueError(f"Invalid ensemble '{ensemble}'. Expected one of: npt, nve, nvt.")
+        name = getattr(self, f"f_thermo_prop_{ensemble}")
+        if name is None:
+            name = Path(f"{ensemble}_prod.{'xvg' if self.units_name == 'gromacs' else 'dat'}")
+        return self.f_file[i] / name
+
+    def _native_per_ps(self) -> float:
+        """Native time units per picosecond (1000 for LAMMPS real; 1 for lj, as a guess)."""
+        return 1.0 if self.units["reduced"] else 1e-12 / self.units["time_s"]
+
+    def _parse_thermo(self, path: str | Path) -> dict:
+        """Read a thermo file: LAMMPS ``fix ave/time`` output or GROMACS ``gmx energy`` .xvg.
+
+        Adds ``time`` (native time units).  For .xvg files the GROMACS terms are also
+        available under the LAMMPS-style names used by octp-pp: ``c_T`` (Temperature),
+        ``c_P`` (Pressure), ``v_TotEn`` (Total Energy), ``v_PotEn`` (Potential),
+        ``v_Volume`` (Volume) and ``v_Density`` (Density).
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Thermo file not found: {path}")
+        if path.suffix == ".xvg":
+            data = dict(_core.parse_xvg(str(path)))
+            for alias, term in (("c_T", "Temperature"), ("c_P", "Pressure"),
+                                ("v_TotEn", "Total Energy"), ("v_PotEn", "Potential"),
+                                ("v_Volume", "Volume"), ("v_Density", "Density")):
+                if term in data:
+                    data.setdefault(alias, data[term])
+            data["time"] = np.array(data["Time"]) * self._native_per_ps()  # xvg time in ps
+        else:
+            data = dict(_core.parse_thermoprop(str(path)))
+            data["time"] = np.array(data["TimeStep"]) * self.dt
+        return data
+
+    @staticmethod
+    def _ensemble_key(name: str, unit: str, ensemble: str) -> str:
+        """Result key; non-NVT ensembles get a suffix (e.g. ``Tot Energy NVE/[kJ]``)."""
+        return f"{name}/[{unit}]" if ensemble == "nvt" else f"{name} {ensemble.upper()}/[{unit}]"
 
     def _file_units(self, header: dict) -> dict:
         """Unit system of one OCTP file (its own header, else the resolved system)."""
@@ -530,19 +582,10 @@ class PP_OCTP:
         if ensemble not in valid_ensembles:
             raise ValueError(f"Invalid ensemble '{ensemble}'. Expected one of: {', '.join(sorted(valid_ensembles))}.")
         
-        # Get the filename for the specified ensemble
-        filename_attr = getattr(self, f"f_thermo_prop_{ensemble}")
-        
         result = []
         for i in range(len(self.f_file)):
-            filepath = self.f_file[i] / filename_attr
-            
-            # Check if file exists (valid version)
-            if not filepath.exists():
-                raise FileNotFoundError(f"Thermoprop file not found: {filepath}")
-            
-            # Read the property data
-            data = _core.parse_thermoprop(str(filepath))
+            filepath = self._thermo_path(i, ensemble)
+            data = self._parse_thermo(filepath)
             if property not in data:
                 available = ", ".join(sorted(data))
                 raise KeyError(
@@ -554,7 +597,7 @@ class PP_OCTP:
             
             # Plot if requested - apply filtering only to plotted data
             if self.plotting or plotting:
-                time = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["time"])
                 plot_data = np.array(data[property])
                 if filter_time is not None:
                     # Calculate actual time spacing between data points
@@ -563,9 +606,9 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt  # fallback to dt if only one data point
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time * 1000 > time_spacing:
+                    if filter_time * self._native_per_ps() > time_spacing:
                         # Convert filter_time (ps) to number of data points
-                        span = filter_time * 1000 / time_spacing
+                        span = filter_time * self._native_per_ps() / time_spacing
                         plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
                 fig = self._get_fig(f"{property} {ensemble}")
                 fig.add_trace(go.Scatter(
@@ -591,6 +634,7 @@ class PP_OCTP:
     def pressure(
         self,
         plotting: bool = False,
+        ensemble: str = "nvt",
         filter_time: float | None = None,
         print_per_run: bool = False,
     ) -> None:
@@ -609,7 +653,7 @@ class PP_OCTP:
 
         pressure_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
+            data = self._parse_thermo(self._thermo_path(i, ensemble))
             pressure_i = np.array(data["c_P"]) * self.units["pressure_pa"]
             pressure_list.append(float(np.mean(pressure_i)))
 
@@ -617,7 +661,7 @@ class PP_OCTP:
                 print(f"Pressure for run {self.f_runs[i]}: {pressure_list[-1]:.6e} Pa")
 
             if self.plotting or plotting:
-                time = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["time"])
                 if filter_time is not None:
                     # Calculate actual time spacing between data points
                     if len(time) > 1:
@@ -625,14 +669,14 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time * 1000 > time_spacing:
-                        span = filter_time * 1000 / time_spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
                         pressure_plot = pd.DataFrame(pressure_i).ewm(span=span).mean().values.flatten()
                     else:
                         pressure_plot = pressure_i
                 else:
                     pressure_plot = pressure_i
-                fig = self._get_fig("pressure")
+                fig = self._get_fig(f"pressure {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=pressure_plot * 1e-5,
                     name=f"{self.f_runs[i]}, p_ave={pressure_list[-1]*1e-5:.2f} bar",
@@ -640,21 +684,22 @@ class PP_OCTP:
                 ))
 
         if self.plotting or plotting:
-            fig = self._get_fig("pressure")
+            fig = self._get_fig(f"pressure {ensemble}")
             fig.update_layout(
-                title="pressure",
+                title=f"pressure ({ensemble})",
                 xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="pressure (bar)",
             )
-            self._show("pressure")
+            self._show(f"pressure {ensemble}")
 
-        self.results["Pressure/[Pa]"] = [
+        self.results[self._ensemble_key("Pressure", "Pa", ensemble)] = [
             float(np.mean(pressure_list)), float(np.std(pressure_list)), len(self.f_file)
         ]
 
     def tot_energy(
         self,
         plotting: bool = False,
+        ensemble: str = "nvt",
         filter_time: float | None = None,
         unit_conversion: float | None = None,
         print_per_run: bool = False,
@@ -675,7 +720,7 @@ class PP_OCTP:
         conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
         total_energy_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
+            data = self._parse_thermo(self._thermo_path(i, ensemble))
             total_energy_i = np.array(data["v_TotEn"])
             total_energy_list.append(float(np.mean(total_energy_i)))
 
@@ -683,7 +728,7 @@ class PP_OCTP:
                 print(f"Total energy for run {self.f_runs[i]}: {total_energy_list[-1] * conversion_factor:.6e} kJ")
 
             if self.plotting or plotting:
-                time = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["time"])
                 if filter_time is not None:
                     # Calculate actual time spacing between data points
                     if len(time) > 1:
@@ -691,14 +736,14 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time * 1000 > time_spacing:
-                        span = filter_time * 1000 / time_spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
                         total_energy_plot = pd.DataFrame(total_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
                     else:
                         total_energy_plot = total_energy_i * conversion_factor
                 else:
                     total_energy_plot = total_energy_i * conversion_factor
-                fig = self._get_fig("total energy")
+                fig = self._get_fig(f"total energy {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=total_energy_plot,
                     name=self.f_runs[i],
@@ -706,21 +751,22 @@ class PP_OCTP:
                 ))
 
         if self.plotting or plotting:
-            fig = self._get_fig("total energy")
+            fig = self._get_fig(f"total energy {ensemble}")
             fig.update_layout(
-                title="total energy",
+                title=f"total energy ({ensemble})",
                 xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="total energy (kJ)",
             )
-            self._show("total energy")
+            self._show(f"total energy {ensemble}")
 
-        self.results["Tot Energy/[kJ]"] = [
+        self.results[self._ensemble_key("Tot Energy", "kJ", ensemble)] = [
             float(np.mean(total_energy_list)), float(np.std(total_energy_list)), len(self.f_file)
         ]
 
     def pot_energy(
         self,
         plotting: bool = False,
+        ensemble: str = "nvt",
         filter_time: float | None = None,
         unit_conversion: float | None = None,
         print_per_run: bool = False,
@@ -741,7 +787,7 @@ class PP_OCTP:
         conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
         potential_energy_list = []
         for i in range(len(self.f_file)):
-            data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
+            data = self._parse_thermo(self._thermo_path(i, ensemble))
             potential_energy_i = np.array(data["v_PotEn"])
             potential_energy_list.append(float(np.mean(potential_energy_i) * conversion_factor))
 
@@ -749,7 +795,7 @@ class PP_OCTP:
                 print(f"Potential energy for run {self.f_runs[i]}: {potential_energy_list[-1]:.6e} kJ")
 
             if self.plotting or plotting:
-                time = np.array(data["TimeStep"]) * self.dt
+                time = np.array(data["time"])
                 if filter_time is not None:
                     # Calculate actual time spacing between data points
                     if len(time) > 1:
@@ -757,14 +803,14 @@ class PP_OCTP:
                     else:
                         time_spacing = self.dt
                     # Only filter if filter_time is larger than the time spacing
-                    if filter_time * 1000 > time_spacing:
-                        span = filter_time * 1000 / time_spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
                         potential_energy_plot = pd.DataFrame(potential_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
                     else:
                         potential_energy_plot = potential_energy_i * conversion_factor
                 else:
                     potential_energy_plot = potential_energy_i * conversion_factor
-                fig = self._get_fig("potential energy")
+                fig = self._get_fig(f"potential energy {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=potential_energy_plot,
                     name=self.f_runs[i],
@@ -772,15 +818,15 @@ class PP_OCTP:
                 ))
 
         if self.plotting or plotting:
-            fig = self._get_fig("potential energy")
+            fig = self._get_fig(f"potential energy {ensemble}")
             fig.update_layout(
-                title="potential energy",
+                title=f"potential energy ({ensemble})",
                 xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="potential energy (kJ)",
             )
-            self._show("potential energy")
+            self._show(f"potential energy {ensemble}")
 
-        self.results["Potential Energy/[kJ]"] = [
+        self.results[self._ensemble_key("Potential Energy", "kJ", ensemble)] = [
             float(np.mean(potential_energy_list)), float(np.std(potential_energy_list)), len(self.f_file)
         ]
 
@@ -797,7 +843,14 @@ class PP_OCTP:
 
         density_list = []
         for i in range(len(self.f_file)):
-            density_value = _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
+            if (self.f_file[i] / self.f_density).is_file():
+                density_value = _core.parse_volume_density(str(self.f_file[i] / self.f_density)) * 1000.0
+            else:  # GROMACS: Density term (kg/m^3) of the NPT gmx energy output
+                data = self._parse_thermo(self._thermo_path(i, "npt"))
+                if "Density" not in data:
+                    raise KeyError(f"No density file and no 'Density' term in "
+                                   f"{self._thermo_path(i, 'npt')}")
+                density_value = float(np.mean(data["Density"]))
             density_list.append(density_value)
             
             if print_per_run:
@@ -1651,11 +1704,81 @@ class PP_OCTP:
 
     def electrical_conductivity(
         self,
+        plotting: bool = False,
+        print_per_run: bool = False,
+    ) -> None:
+        """Compute the electrical conductivity (S/m) from the OCTP dipole MSD file.
+
+        Fits ``MSD_all`` of ``electricalconductivity.dat`` (the collective translational
+        plus intramolecular dipole MSD written by the OCTP LAMMPS plugin and the GROMACS
+        module, divided by 6) and evaluates
+
+            sigma = slope * F / (V * T),
+
+        with F the conversion factor of the file's unit system (``unit_system(...)
+        ["electrical_conductivity"]``), V the box volume and T the mean temperature.
+        Estimates from Onsager coefficients or self-diffusivities (Nernst-Einstein) are
+        available via :meth:`electrical_conductivity_from_onsager`.
+
+        Parameters
+        ----------
+        plotting : bool
+            Whether to plot the dipole MSDs and fits. Default is False.
+        print_per_run : bool
+            Whether to print the conductivity of each run. Default is False.
+        """
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        conductivity = np.zeros(len(self.f_file))
+        for i in range(len(self.f_file)):
+            path = self.f_file[i] / self.f_econd
+            file_units = self._file_units(read_octp2_header(path))
+            data = _core.parse_octp_file(str(path))
+            time = np.array(data["Time"])
+            msd_all = np.array(data["MSD_all"])
+            slope, time_fit, fit = self.diff_calculator(time, msd_all)
+            volume_native = self.volume[i] / file_units["volume_m3"]
+            conductivity[i] = (slope * file_units["electrical_conductivity"]
+                               / (volume_native * self.temperature[i]))
+
+            if print_per_run:
+                print(f"Electrical conductivity in run {self.f_runs[i]}: {conductivity[i]:.6e} S/m")
+
+            if self.plotting or plotting:
+                fig = self._get_fig("electrical conductivity")
+                fig.add_trace(go.Scatter(
+                    x=time, y=msd_all, mode="markers", name=self.f_runs[i],
+                    marker={"color": _color(i), "size": 4},
+                ))
+                fig.add_trace(go.Scatter(
+                    x=time_fit, y=fit, mode="lines", showlegend=False,
+                    line={"color": _color(i), "dash": "dot"},
+                ))
+
+        if self.plotting or plotting:
+            fig = self._get_fig("electrical conductivity")
+            fig.update_layout(
+                title="electrical conductivity (dipole MSD)",
+                xaxis_title=f"time ({self.units['time_label']})",
+                yaxis_title=f"MSD_all (({self.units['charge_label']}*{self.units['length_label']})^2)",
+                xaxis_type="log", yaxis_type="log",
+            )
+            self._show("electrical conductivity")
+
+        self.results["Electrical conductivity/[S/m]"] = self.repacking_results(conductivity)
+
+    def electrical_conductivity_from_onsager(
+        self,
         ion_names: list[str],
         ion_charges: list[float],
         method: str = "direct"
     ) -> None:
-        """Compute electrical conductivity (S/m) using specified method.
+        """Compute the electrical conductivity (S/m) from transport coefficients.
+
+        Uses the Onsager coefficients ("direct") or the self-diffusivities
+        (Nernst-Einstein); :meth:`electrical_conductivity` fits the OCTP dipole MSD file
+        directly.
 
         Parameters
         ----------

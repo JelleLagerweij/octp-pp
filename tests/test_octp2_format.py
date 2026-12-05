@@ -1,4 +1,5 @@
 """OCTP 2.0 output: version check, per-molecule MSDs, molecule counts and unit systems."""
+import re
 import warnings
 from pathlib import Path
 
@@ -12,7 +13,8 @@ DATA = Path(__file__).parent / "data_octp2"
 LEGACY = Path(__file__).parent.parent / "examples" / "data"
 LOOSE_FIT = dict(min_window=3, max_window=10, max_error=0.6, margin=0.0)  # 1000-step fixtures
 LMP_FILES = dict(diff_self="diffself.dat", diff_onsager="diffonsag.dat", viscosity="viscosity.dat",
-                 thermal_conductivity="tconductivity.dat", log="log.txt")
+                 thermal_conductivity="tconductivity.dat",
+                 electrical_conductivity="econductivity.dat", log="log.txt")
 
 
 def _lammps(folder="lammps_real", **kwargs):
@@ -121,3 +123,63 @@ def test_unit_system_factors():
     with pytest.raises(ValueError):
         octp.unit_system("atom")
 
+
+
+def test_gromacs_thermo_from_gmx_energy_xvg():
+    """GROMACS mode reads <ensemble>_prod.xvg (gmx energy); averages match gmx energy's."""
+    pp = _gromacs()
+    pp.mandatory_properties()
+    pp.pressure()
+    pp.tot_energy()
+    pp.pot_energy()
+    # averages reported by `gmx energy` for this run
+    assert pp.temperature[0] == pytest.approx(298.695, abs=5e-4)
+    assert pp.results["Pressure/[Pa]"][0] == pytest.approx(-334.952e5, rel=1e-5)
+    assert pp.results["Tot Energy/[kJ]"][0] == pytest.approx(-23824.9, rel=1e-5)  # kJ/mol
+    assert pp.results["Potential Energy/[kJ]"][0] == pytest.approx(-26771.5, rel=1e-5)
+    assert pp.results_in("gromacs")["Pressure/[bar]"][0] == pytest.approx(-334.952, rel=1e-5)
+
+
+def test_thermo_ensemble_selection_and_run_length():
+    pp = _gromacs()
+    pp.filenames(log="md_log.txt", thermo_prop_nve="nvt_prod.xvg")  # stand-in NVE file
+    pp.tot_energy(ensemble="nve")
+    assert "Tot Energy NVE/[kJ]" in pp.results
+    with pytest.raises(ValueError, match="ensemble"):
+        pp.read_thermoprop("Temperature", ensemble="nph")
+    temps = pp.read_thermoprop("Temperature")       # GROMACS term name
+    assert np.allclose(temps[0], pp.read_thermoprop("c_T")[0])  # LAMMPS-style alias
+    # the 2 ps fixture run is longer than 1e-6 ns and shorter than 1 ns
+    pp.check_successful(minimum_duration_ns=1e-6)
+    assert pp.f_runs == ["run_1"]
+    pp.check_successful(minimum_duration_ns=1.0)
+    assert pp.f_runs == []
+
+
+def _header_sigma_factor(path):
+    """Conversion factor printed in the dipole-MSD header note (independent of unit_system)."""
+    for line in Path(path).read_text().splitlines():
+        m = re.search(r"Multiply slope d\(MSD\)/dt by ([0-9.eE+-]+) / \(V_nm3 \* T_K\)", line)
+        if m:
+            return float(m.group(1))
+    raise AssertionError("no sigma factor in header")
+
+
+@pytest.mark.parametrize("engine", ["lammps", "gromacs"])
+def test_electrical_conductivity_from_dipole_msd(engine):
+    pp = _lammps() if engine == "lammps" else _gromacs()
+    pp.electrical_conductivity()
+    sigma = pp.results["Electrical conductivity/[S/m]"][0]
+    path = pp.f_file[0] / pp.f_econd
+    data = core.parse_octp_file(str(path))
+    slope, _, _ = pp.diff_calculator(np.array(data["Time"]), np.array(data["MSD_all"]))
+    expected = slope * _header_sigma_factor(path) / (pp.volume[0] * 1e27 * pp.temperature[0])
+    assert np.isfinite(sigma)
+    assert sigma == pytest.approx(expected, rel=1e-8)
+
+
+def test_electrical_conductivity_from_onsager_is_available():
+    pp = _gromacs()
+    pp.onsager_coeff()
+    pp.electrical_conductivity_from_onsager(ion_names=["NA", "CL"], ion_charges=[1, -1])
+    assert np.isfinite(pp.results["E conduct Ons/[S/m]"][0])
