@@ -2,7 +2,6 @@
 from pathlib import Path
 
 import octp_pp as octp
-import octp_pp.helpers as hf
 import pytest
 
 DATA_DIR = Path(__file__).parent.parent / "examples" / "data"
@@ -26,6 +25,8 @@ def mixture():
 
 
 def test_full_workflow(mixture):
+    """The example data is OCTP 1.x output: this octp-pp version must refuse it and point
+    to octp-pp 0.2.7 (the OCTP 2.0 workflow is covered by test_octp2_format.py)."""
     if mixture is None:
         pytest.skip("No mixture")
     mixture.filenames(
@@ -37,23 +38,8 @@ def test_full_workflow(mixture):
     )
     mixture.changefit(margin=0.1, min_window=12, max_window=45, max_error=0.08)
     mixture.check_successful(minimum_duration_ns=50)
-    mixture.mandatory_properties()
-    mixture.density()
-    mixture.molarity('OH')
-    mixture.molarity('SCN')
-    mixture.molality('OH', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
-    mixture.molality('SCN', 'wat', hf.MOLECULAR_WEIGHTS['WAT'])
-    mixture.viscosity(msd_type='all')
-    mixture.self_diffusivity(YH_correction=True, min_displacement=0.0)
-    mixture.onsager_coeff(min_displacement=0.0)
-    mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='direct')
-    mixture.electrical_conductivity(ion_names=['Na', 'OH', 'SCN'], ion_charges=[1, -1, -1], method='nernst-einstein-YH')
-    mixture.coord_number(solvent='wat', interpolate_spline=10, neighbor_count=100)
-    mixture.bond_angles()
-    assert hasattr(mixture, 'results') and len(mixture.results) > 0
-    import tempfile
-    mixture.store(location=Path(tempfile.gettempdir()))
-
+    with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
+        mixture.mandatory_properties()
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

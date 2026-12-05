@@ -75,7 +75,7 @@ mixture.store()   # writes postprocessed.csv next to the data folder
 
 ## OCTP 2.0 output files (LAMMPS `ordern/*` fixes and GROMACS)
 
-OCTP 2.0 output files carry a self-describing header (`#NOTE:` lines with units and
+OCTP 2.0 output files carry a self-describing header (`#OCTP_VERSION:`, `#NOTE:` lines with units and
 SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
 `#MEAN_VOLUME_NM3` and `#MSD_DIVIDED_BY`). `PP_OCTP` detects this automatically:
 
@@ -88,9 +88,12 @@ SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
 - **Volume** — taken from `#MEAN_VOLUME_NM3` when no `volume.dat` is present.
 
 The temperature still comes from the thermo file (`thermo_prop`, column `c_T`).
-OCTP 1.x files (no such header) are processed exactly as before (raw MSDs, LAMMPS
-`real` units, `N_i` = atoms per group from the log file). `octp_pp.read_octp_header(path)`
-returns the parsed header.
+**OCTP 1.x output is not supported by this version.** Every OCTP 2.0 file starts with
+`#OCTP_VERSION: 2.0.0`; files without it (and without an OCTP 2.0 unit header) raise an
+`OCTPFormatError` explaining that OCTP 1.x LAMMPS output needs octp-pp 0.2.7
+(`pip install "octp-pp==0.2.7"`). Output of a newer OCTP major version asks to update
+octp-pp. `octp_pp.read_octp_header(path)` returns the parsed header and
+`octp_pp.octp_version(header)` the format version.
 
 ## Unit systems
 

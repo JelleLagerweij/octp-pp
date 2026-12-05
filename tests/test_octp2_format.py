@@ -1,0 +1,123 @@
+"""OCTP 2.0 output: version check, per-molecule MSDs, molecule counts and unit systems."""
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import octp_pp as octp
+from octp_pp import _octp_pp as core
+
+DATA = Path(__file__).parent / "data_octp2"
+LEGACY = Path(__file__).parent.parent / "examples" / "data"
+LOOSE_FIT = dict(min_window=3, max_window=10, max_error=0.6, margin=0.0)  # 1000-step fixtures
+LMP_FILES = dict(diff_self="diffself.dat", diff_onsager="diffonsag.dat", viscosity="viscosity.dat",
+                 thermal_conductivity="tconductivity.dat", log="log.txt")
+
+
+def _lammps(folder="lammps_real", **kwargs):
+    pp = octp.PP_OCTP(DATA / folder, ["run_1"], groups=["wat", "met"], **kwargs)
+    pp.filenames(**LMP_FILES)
+    pp.changefit(**LOOSE_FIT)
+    return pp
+
+
+def _gromacs(**kwargs):
+    pp = octp.PP_OCTP(DATA / "gromacs", ["run_1"], groups=["SOL", "NA", "CL"], **kwargs)
+    pp.filenames(log="md_log.txt")
+    pp.changefit(**LOOSE_FIT)
+    return pp
+
+
+def test_legacy_lammps_output_requires_octp_pp_0_2_7():
+    if not LEGACY.exists():
+        pytest.skip("legacy example data not found")
+    pp = octp.PP_OCTP(LEGACY, ["run_1"], groups=["wat", "Na", "OH", "SCN"], dt=2)
+    pp.filenames(diff_self="diffself.dat", diff_onsager="diffonsag.dat", log="log.lammps")
+    with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
+        pp.self_diffusivity()
+
+
+def test_newer_octp_major_version_is_rejected(tmp_path):
+    f = tmp_path / "selfdiffusivity.dat"
+    f.write_text("#OCTP_VERSION: 3.0.0\n#Time\tMSD__A\n1 1.0\n")
+    with pytest.raises(octp.OCTPFormatError, match="Update octp-pp"):
+        octp.read_octp2_header(f)
+
+
+def test_octp_version_header():
+    header = octp.read_octp2_header(DATA / "lammps_real" / "run_1" / "diffself.dat")
+    assert octp.octp_version(header) == (2, 0, 0)
+    assert header["meta"]["MSD_DIVIDED_BY"] == "N_i"
+
+
+def test_prerelease_output_without_version_warns():
+    path = DATA / "lammps_real_undivided" / "run_1" / "diffself.dat"
+    octp._PRERELEASE_WARNED.discard(str(path))
+    with pytest.warns(UserWarning, match="pre-release OCTP 2.0"):
+        octp.read_octp2_header(path)
+
+
+def test_lammps_counts_volume_and_units_from_header():
+    pp = _lammps()
+    pp.self_diffusivity()
+    pp.onsager_coeff()
+    assert pp.units_name == "real" and pp.units_source == "OCTP header"
+    assert pp.N_source == "SPECIES_MOLECULES header"
+    assert list(pp.N_per_group) == [250, 250]
+    assert pp.volume[0] == pytest.approx(23.74463325e-27, rel=1e-9)
+    for key in ("Self diffusivity wat/[m^2/s]", "Onsager watwat/[m^2/s]"):
+        assert np.isfinite(pp.results[key][0]) and pp.results[key][0] > 0
+
+
+def test_per_molecule_msds_are_not_divided_twice():
+    """Raw (undivided) and per-molecule MSD files of one trajectory give the same results."""
+    divided, raw = _lammps(), _lammps("lammps_real_undivided")
+    for pp in (divided, raw):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # pre-release header warning of the raw files
+            pp.self_diffusivity()
+            pp.onsager_coeff()
+    for key in ("Self diffusivity wat/[m^2/s]", "Self diffusivity met/[m^2/s]",
+                "Onsager watwat/[m^2/s]", "Onsager watmet/[m^2/s]", "Onsager metmet/[m^2/s]"):
+        # files are written with 6 significant digits
+        assert divided.results[key][0] == pytest.approx(raw.results[key][0], rel=1e-4)
+
+
+def test_gromacs_counts_and_units():
+    pp = _gromacs()
+    pp.self_diffusivity()
+    assert pp.units_name == "gromacs"
+    assert list(pp.N_per_group) == [384, 12, 12]
+    assert pp.volume[0] == pytest.approx(12.16699982e-27, rel=1e-9)
+    d_si = pp.results["Self diffusivity SOL/[m^2/s]"][0]
+    assert pp.results_in("gromacs")["Self diffusivity SOL/[nm^2/ps]"][0] == pytest.approx(d_si / 1e-6)
+
+
+def test_unit_detection_from_log_files():
+    assert core.read_unit_style(str(DATA / "lammps_real" / "run_1" / "log.txt")) == "real"
+    assert core.read_unit_style(str(DATA / "gromacs" / "run_1" / "md_log.txt")) == "gromacs"
+
+
+def test_output_units_conversion():
+    pp = _lammps(output_units="metal")
+    pp.self_diffusivity()
+    d_si = pp.results["Self diffusivity wat/[m^2/s]"][0]
+    metal = pp.results_in()
+    assert metal["Self diffusivity wat/[Angstrom^2/ps]"][0] == pytest.approx(d_si / 1e-8)
+    assert pp.results_in("real")["Volume/[Angstrom^3]"][0] == pytest.approx(23744.63325, rel=1e-9)
+    with pytest.raises(ValueError, match="lj"):
+        pp.results_in("lj")
+
+
+def test_unit_system_factors():
+    real = octp.unit_system("real")
+    assert real["diffusivity"] == pytest.approx(1e-5)
+    assert real["viscosity"] == pytest.approx(1.01325e-10)
+    assert real["thermal_conductivity"] == pytest.approx(6.9477e4, rel=1e-4)
+    assert octp.unit_system("metal")["viscosity"] == pytest.approx(1e-7)
+    assert octp.unit_system("gromacs")["diffusivity"] == pytest.approx(1e-6)
+    assert octp.unit_system("lj")["reduced"]
+    with pytest.raises(ValueError):
+        octp.unit_system("atom")
+

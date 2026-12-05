@@ -42,12 +42,13 @@ warnings.filterwarnings(
 #
 # OCTP 2.0 (LAMMPS ordern/* fixes and the GROMACS Order-n module) writes
 #   #TITLE: ...                       (optional)
+#   #OCTP_VERSION: 2.0.0              (output format version)
 #   #NOTE: / #WARNING: ...            (units, normalisation, SI conversion factor)
 #   #KEY: value                       (LAMMPS_UNITS, MEAN_VOLUME_NM3, SPECIES_MOLECULES,
 #                                      MEAN_PRESSURE_BAR, MSD_DIVIDED_BY, ...)
 #   #Time ...                         (column header)
-# Files without these lines (OCTP 1.x) are processed as before: raw MSDs and N_i from
-# the LAMMPS log, in the unit system given by `units` / the log file (default real).
+# Files without #OCTP_VERSION and without a unit system in the header are OCTP 1.x LAMMPS
+# output; this version rejects them with an OCTPFormatError pointing to octp-pp 0.2.7.
 #
 # Unit systems (LAMMPS `units` styles and `gromacs`) live in the Rust core, built on the
 # typed SI quantities of the `quantity` crate (as in FeOs); `unit_system(name)` returns
@@ -116,6 +117,25 @@ def _species_counts(meta: dict) -> dict:
     return counts
 
 
+LEGACY_OCTP_PP_VERSION = "0.2.7"   # last octp-pp release for OCTP 1.x output
+SUPPORTED_OCTP_MAJOR = 2           # OCTP output format major version read by this octp-pp
+_PRERELEASE_WARNED: set[str] = set()
+
+
+class OCTPFormatError(ValueError):
+    """Raised for OCTP output that this octp-pp version cannot process (OCTP 1.x)."""
+
+
+def _legacy_error(path: str | Path) -> OCTPFormatError:
+    return OCTPFormatError(
+        f"'{path}' is OCTP 1.x LAMMPS output: its header has no '#OCTP_VERSION:' line. "
+        f"This octp-pp version only reads OCTP {SUPPORTED_OCTP_MAJOR}.x output "
+        f"(LAMMPS ordern/* fixes and the GROMACS Order-n module). To post-process OCTP 1.x "
+        f"output, use octp-pp {LEGACY_OCTP_PP_VERSION}:  "
+        f'pip install "octp-pp=={LEGACY_OCTP_PP_VERSION}"'
+    )
+
+
 def header_unit_system(header: dict) -> str | None:
     """Unit system stated by an OCTP 2.0 header, or ``None`` (OCTP 1.x file)."""
     if "LAMMPS_UNITS" in header["meta"]:
@@ -124,6 +144,45 @@ def header_unit_system(header: dict) -> str | None:
         if note.startswith("NOTE: Time is in ps"):
             return "gromacs"
     return None
+
+
+def octp_version(header: dict) -> tuple[int, ...] | None:
+    """OCTP output format version from ``#OCTP_VERSION`` (``None`` if absent)."""
+    value = header["meta"].get("OCTP_VERSION")
+    if not value:
+        return None
+    try:
+        return tuple(int(part) for part in value.split()[0].split("."))
+    except ValueError as err:
+        raise OCTPFormatError(f"Cannot parse '#OCTP_VERSION: {value}'") from err
+
+
+def read_octp2_header(path: str | Path) -> dict:
+    """Read the header of an OCTP 2.x output file.
+
+    Raises :class:`OCTPFormatError` for OCTP 1.x output (use octp-pp 0.2.7) and for
+    output of a newer OCTP major version (update octp-pp).  Pre-release OCTP 2.0 output
+    without ``#OCTP_VERSION`` (but with a unit system in the header) is accepted with a
+    warning.
+    """
+    header = read_octp_header(path)
+    version = octp_version(header)
+    if version is not None:
+        if version[0] > SUPPORTED_OCTP_MAJOR:
+            raise OCTPFormatError(
+                f"'{path}' was written by OCTP {'.'.join(map(str, version))}; this octp-pp "
+                f"version reads OCTP {SUPPORTED_OCTP_MAJOR}.x output. Update octp-pp."
+            )
+        if version[0] < SUPPORTED_OCTP_MAJOR:
+            raise _legacy_error(path)
+        return header
+    if header_unit_system(header) is None:
+        raise _legacy_error(path)
+    if str(path) not in _PRERELEASE_WARNED:
+        _PRERELEASE_WARNED.add(str(path))
+        warnings.warn(f"'{path}' has no '#OCTP_VERSION' line (pre-release OCTP 2.0 output); "
+                      "processing it as OCTP 2.0.", stacklevel=2)
+    return header
 
 
 # ─── main class ──────────────────────────────────────────────────────────────
@@ -145,9 +204,11 @@ class PP_OCTP:
     units:
         Unit system of the simulation: a LAMMPS ``units`` style (``lj``, ``real``,
         ``metal``, ``si``, ``cgs``, ``electron``, ``micro``, ``nano``) or ``gromacs``.
-        OCTP 2.0 files state their unit system in the header, which takes precedence.
-        If not given, it is read from the simulation log (``units`` command in
-        ``log.lammps``, or a GROMACS ``md.log``), else ``real`` is assumed.
+        OCTP 2.0 files state their unit system in the header, which takes precedence;
+        ``units`` applies to the thermo, volume and RDF files.  If not given, it is read
+        from the simulation log (``units`` command in ``log.lammps``, or a GROMACS
+        ``md.log``), else ``real`` is assumed.  OCTP 1.x output is rejected with an
+        :class:`OCTPFormatError` (use octp-pp 0.2.7 for it).
     output_units:
         Unit system of :meth:`store` and :meth:`results_in`: ``si`` (default) or any
         name accepted by ``units``.  Results are always computed in SI internally.
@@ -361,7 +422,7 @@ class PP_OCTP:
     def _header_species_counts(self, i: int) -> dict:
         for path in (self.f_file[i] / self.f_Ds, self.f_file[i] / self.f_DO):
             if path.is_file():
-                counts = _species_counts(read_octp_header(path)["meta"])
+                counts = _species_counts(read_octp2_header(path)["meta"])
                 if counts:
                     return counts
         return {}
@@ -384,11 +445,10 @@ class PP_OCTP:
         3. the simulation log (``units`` command in log.lammps, or a GROMACS md.log),
         4. ``real`` (OCTP 1.x default), with a warning.
         """
-        from_header = None
-        for path in self._octp_files(0):
-            from_header = header_unit_system(read_octp_header(path))
-            if from_header:
-                break
+        # every OCTP MSD file must be OCTP 2.0 output (OCTP 1.x -> OCTPFormatError)
+        headers = [read_octp2_header(path) for i in range(len(self.f_file))
+                   for path in self._octp_files(i)]
+        from_header = header_unit_system(headers[0]) if headers else None
         from_log = self._log_unit_system(0)
         if from_header and self.units_arg and from_header != self.units_arg:
             warnings.warn(f"units='{self.units_arg}' differs from the OCTP file headers "
@@ -418,7 +478,7 @@ class PP_OCTP:
         if (self.f_file[i] / self.f_V).is_file():
             return _core.parse_volume_density(str(self.f_file[i] / self.f_V)) * self.units["volume_m3"]
         for path in self._octp_files(i):
-            meta = read_octp_header(path)["meta"]
+            meta = read_octp2_header(path)["meta"]
             if "MEAN_VOLUME_NM3" in meta:
                 return float(meta["MEAN_VOLUME_NM3"].split()[0]) * 1e-27
             if "MEAN_VOLUME_SIGMA3" in meta:  # lj units
@@ -1192,7 +1252,7 @@ class PP_OCTP:
             time = np.array(data["Time"])
             # OCTP LAMMPS: slope/T in pressure*time units; the OCTP GROMACS module
             # already applies the SI prefactor (slope/T in Pa*s)
-            file_units = self._file_units(read_octp_header(self.f_file[i] / self.f_visc))
+            file_units = self._file_units(read_octp2_header(self.f_file[i] / self.f_visc))
             conversion_factor = (1.0 if file_units["name"] == "gromacs"
                                  else file_units["viscosity"]) / self.temperature[i]
 
@@ -1258,7 +1318,7 @@ class PP_OCTP:
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            file_units = self._file_units(read_octp_header(self.f_file[i] / self.f_conT))
+            file_units = self._file_units(read_octp2_header(self.f_file[i] / self.f_conT))
             conversion_factor = file_units["thermal_conductivity"] / (self.temperature[i] ** 2)
 
             diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
@@ -1331,7 +1391,7 @@ class PP_OCTP:
 
             for i in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
-                header = read_octp_header(self.f_file[i] / self.f_Ds)
+                header = read_octp2_header(self.f_file[i] / self.f_Ds)
                 file_units = self._file_units(header)
                 time = np.array(data["Time"])
                 # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
@@ -1411,7 +1471,7 @@ class PP_OCTP:
 
                 for k in range(len(self.f_file)):
                     data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
-                    header = read_octp_header(self.f_file[k] / self.f_DO)
+                    header = read_octp2_header(self.f_file[k] / self.f_DO)
                     file_units = self._file_units(header)
                     # OCTP 2.0 MSDs are already divided by N_total (#MSD_DIVIDED_BY: N_total)
                     divisor = (1.0 if header["meta"].get("MSD_DIVIDED_BY") == "N_total"

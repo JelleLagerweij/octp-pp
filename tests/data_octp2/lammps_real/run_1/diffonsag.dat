@@ -1,0 +1,18 @@
+#OCTP_VERSION: 2.0.0
+#NOTE: Time is in fs and Onsager MSDs are in Angstrom^2 (1 Angstrom^2/fs = 1e-05 m^2/s).
+#NOTE: MSDs have been divided by N_total (sum of #SPECIES_MOLECULES) and by 6 (all) or 2 (x, y, z); the slope d(MSD)/dt is Lambda_ij. Multiply Lambda_ij by N_total / (V * k_B) for number-flux L_ij (forces -grad(mu_j/T), as for L_iq and L_qq).
+#LAMMPS_UNITS: real
+#MEAN_VOLUME_NM3: 23.74463325
+#SPECIES_MOLECULES: wat=250 met=250
+#MSD_DIVIDED_BY: N_total
+#Time	MSD__wat_wat	MSD__wat_met	MSD__met_met	
+ 100 0.0146539 -0.00823877 0.00463204
+ 200 0.0398233 -0.0223897 0.012588
+ 300 0.0547381 -0.0307751 0.0173025
+ 400 0.0587861 -0.033051 0.0185821
+ 500 0.0659727 -0.0370915 0.0208538
+ 600 0.0795339 -0.044716 0.0251404
+ 700 0.111762 -0.0628355 0.0353277
+ 800 0.160477 -0.0902242 0.0507263
+ 900 0.254284 -0.142965 0.0803783
+ 1000 0.381247 -0.214347 0.120511
