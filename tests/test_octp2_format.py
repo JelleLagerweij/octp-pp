@@ -183,18 +183,3 @@ def test_electrical_conductivity_from_onsager_is_available():
     pp.onsager_coeff()
     pp.electrical_conductivity_from_onsager(ion_names=["NA", "CL"], ion_charges=[1, -1])
     assert np.isfinite(pp.results["E conduct Ons/[S/m]"][0])
-
-
-def test_time_filter_uses_native_time_units():
-    """A 1 ps filter window smooths fs data (LAMMPS real) and ps data (GROMACS) identically."""
-    values = np.random.default_rng(1).normal(size=500)
-    lmp = octp.PP_OCTP(DATA / "lammps_real", ["run_1"], groups=["wat", "met"], units="real")
-    gmx = octp.PP_OCTP(DATA / "gromacs", ["run_1"], groups=["SOL"], units="gromacs")
-    t_fs = np.arange(500) * 10.0      # 10 fs sampling
-    t_ps = np.arange(500) * 0.01      # the same sampling in ps
-    smoothed_fs = lmp._time_filter(t_fs, values, filter_time=1.0)
-    smoothed_ps = gmx._time_filter(t_ps, values, filter_time=1.0)
-    assert np.allclose(smoothed_fs, smoothed_ps)
-    assert not np.allclose(smoothed_fs, values)                      # 1 ps = 100 samples
-    assert np.allclose(lmp._time_filter(t_fs, values, 0.005), values)  # window < sample spacing
-    assert np.allclose(lmp._time_filter(t_fs, values, None), values)

@@ -370,7 +370,17 @@ class PP_OCTP:
             if self.plotting or plotting:
                 plot_data = np.copy(temperature_i)
                 time = np.array(data["time"])
-                plot_data = self._time_filter(time, plot_data, filter_time)
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt  # fallback to dt if only one data point
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        # Convert filter_time (ps) to number of data points
+                        span = filter_time * self._native_per_ps() / time_spacing
+                        plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
                 fig = self._get_fig("temperature NVT")
                 fig.add_trace(go.Scatter(
                     x=time, y=plot_data,
@@ -506,24 +516,6 @@ class PP_OCTP:
             data["time"] = np.array(data["TimeStep"]) * self.dt
         return data
 
-    def _time_filter(self, time: np.ndarray, values: np.ndarray,
-                     filter_time: float | None) -> np.ndarray:
-        """Exponentially weighted moving average over a window of *filter_time* ps.
-
-        The window is converted to the native time unit of the data (``time`` is in
-        native units, e.g. fs for LAMMPS real, ps for GROMACS; for lj units the window is
-        taken in tau) and then to a number of samples; windows shorter than one sample
-        leave the data unchanged.  Used for plotted data only.
-        """
-        values = np.asarray(values, dtype=float)
-        if filter_time is None or len(time) < 2:
-            return values
-        spacing = float(time[1] - time[0])
-        window = filter_time * self._native_per_ps()
-        if spacing <= 0 or window <= spacing:
-            return values
-        return pd.DataFrame(values).ewm(span=window / spacing).mean().values.flatten()
-
     @staticmethod
     def _ensemble_key(name: str, unit: str, ensemble: str) -> str:
         """Result key; non-NVT ensembles get a suffix (e.g. ``Tot Energy NVE/[kJ]``)."""
@@ -568,7 +560,7 @@ class PP_OCTP:
         plotting : bool
             Whether to create a plot with data from all runs. Default is False.
         filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
             
         Returns
@@ -607,7 +599,17 @@ class PP_OCTP:
             if self.plotting or plotting:
                 time = np.array(data["time"])
                 plot_data = np.array(data[property])
-                plot_data = self._time_filter(time, plot_data, filter_time)
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt  # fallback to dt if only one data point
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        # Convert filter_time (ps) to number of data points
+                        span = filter_time * self._native_per_ps() / time_spacing
+                        plot_data = pd.DataFrame(plot_data).ewm(span=span).mean().values.flatten()
                 fig = self._get_fig(f"{property} {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=plot_data,
@@ -641,7 +643,7 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         print_per_run : bool
             Whether to print the pressure for each run. Default is False.
@@ -660,7 +662,20 @@ class PP_OCTP:
 
             if self.plotting or plotting:
                 time = np.array(data["time"])
-                pressure_plot = self._time_filter(time, pressure_i, filter_time)
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
+                        pressure_plot = pd.DataFrame(pressure_i).ewm(span=span).mean().values.flatten()
+                    else:
+                        pressure_plot = pressure_i
+                else:
+                    pressure_plot = pressure_i
                 fig = self._get_fig(f"pressure {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=pressure_plot * 1e-5,
@@ -694,7 +709,7 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         print_per_run : bool
             Whether to print the total energy for each run. Default is False.
@@ -714,7 +729,20 @@ class PP_OCTP:
 
             if self.plotting or plotting:
                 time = np.array(data["time"])
-                total_energy_plot = self._time_filter(time, total_energy_i, filter_time) * conversion_factor
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
+                        total_energy_plot = pd.DataFrame(total_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
+                    else:
+                        total_energy_plot = total_energy_i * conversion_factor
+                else:
+                    total_energy_plot = total_energy_i * conversion_factor
                 fig = self._get_fig(f"total energy {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=total_energy_plot,
@@ -748,7 +776,7 @@ class PP_OCTP:
         Parameters
         ----------
         filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
+            Time window for exponential weighted moving average filtering in ps (for plotted data only).
             If None, no filtering is applied. Default is None.
         print_per_run : bool
             Whether to print the potential energy for each run. Default is False.
@@ -768,7 +796,20 @@ class PP_OCTP:
 
             if self.plotting or plotting:
                 time = np.array(data["time"])
-                potential_energy_plot = self._time_filter(time, potential_energy_i, filter_time) * conversion_factor
+                if filter_time is not None:
+                    # Calculate actual time spacing between data points
+                    if len(time) > 1:
+                        time_spacing = time[1] - time[0]
+                    else:
+                        time_spacing = self.dt
+                    # Only filter if filter_time is larger than the time spacing
+                    if filter_time * self._native_per_ps() > time_spacing:
+                        span = filter_time * self._native_per_ps() / time_spacing
+                        potential_energy_plot = pd.DataFrame(potential_energy_i).ewm(span=span).mean().values.flatten() * conversion_factor
+                    else:
+                        potential_energy_plot = potential_energy_i * conversion_factor
+                else:
+                    potential_energy_plot = potential_energy_i * conversion_factor
                 fig = self._get_fig(f"potential energy {ensemble}")
                 fig.add_trace(go.Scatter(
                     x=time, y=potential_energy_plot,
