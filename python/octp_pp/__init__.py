@@ -38,6 +38,94 @@ warnings.filterwarnings(
 )
 
 
+# ─── OCTP 2.0 headers and unit systems ───────────────────────────────────────
+#
+# OCTP 2.0 (LAMMPS ordern/* fixes and the GROMACS Order-n module) writes
+#   #TITLE: ...                       (optional)
+#   #NOTE: / #WARNING: ...            (units, normalisation, SI conversion factor)
+#   #KEY: value                       (LAMMPS_UNITS, MEAN_VOLUME_NM3, SPECIES_MOLECULES,
+#                                      MEAN_PRESSURE_BAR, MSD_DIVIDED_BY, ...)
+#   #Time ...                         (column header)
+# Files without these lines (OCTP 1.x) are processed as before: raw MSDs and N_i from
+# the LAMMPS log, in the unit system given by `units` / the log file (default real).
+#
+# Unit systems (LAMMPS `units` styles and `gromacs`) live in the Rust core, built on the
+# typed SI quantities of the `quantity` crate (as in FeOs); `unit_system(name)` returns
+# SI factors such as `diffusivity` (m^2/s per native length^2/time), `viscosity`, ...
+
+UNIT_SYSTEMS = ("lj", "real", "metal", "si", "cgs", "electron", "micro", "nano", "gromacs")
+_UNIT_CACHE: dict[str, dict] = {}
+
+# SI unit label of a result key -> (unit_system factor key, label template in the target system)
+_SI_LABELS = {
+    "m^2/s": ("diffusivity", "{length}^2/{time}"),
+    "Pa*s": ("viscosity", "{pressure}*{time}"),
+    "W/(m*K)": ("thermal_conductivity", "{energy}/({length}*{time}*K)"),
+    "S/m": ("conductivity_unit", "{charge}^2/({energy}*{time}*{length})"),
+    "m^3": ("volume_m3", "{length}^3"),
+    "m": ("length_m", "{length}"),
+    "Pa": ("pressure_pa", "{pressure}"),
+    "s": ("time_s", "{time}"),
+    "kg/m^3": ("mass_density", "{mass}/{length}^3"),
+    "kJ": ("energy_kj_per_mol", "{energy}"),  # octp-pp energies are per mole (kJ/mol)
+}
+
+
+def unit_system(name: str) -> dict:
+    """SI conversion factors and unit labels of a LAMMPS ``units`` style or ``gromacs``."""
+    key = name.strip().lower()
+    if key not in _UNIT_CACHE:
+        _UNIT_CACHE[key] = dict(_core.unit_system(key))
+    return _UNIT_CACHE[key]
+
+
+def read_octp_header(path: str | Path) -> dict:
+    """Return the OCTP 2.0 header of an output file.
+
+    ``{"title": str | None, "notes": [str, ...], "meta": {KEY: value}}``;
+    ``meta`` and ``notes`` are empty for OCTP 1.x files.
+    """
+    out: dict = {"title": None, "notes": [], "meta": {}}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if line.startswith("#Time") or (line and not line.startswith("#") and out["notes"]):
+                break
+            if not line.startswith("#"):
+                continue  # OCTP 1.x free-text title line
+            body = line[1:]
+            if body.startswith(("NOTE:", "WARNING:")):
+                out["notes"].append(body)
+            elif body.startswith("TITLE:"):
+                out["title"] = body.split(":", 1)[1].strip()
+            elif ":" in body:
+                key, value = body.split(":", 1)
+                key = key.strip()
+                if key.replace("_", "").isalnum() and key.upper() == key:
+                    out["meta"][key] = value.strip()
+    return out
+
+
+def _species_counts(meta: dict) -> dict:
+    """Parse ``SPECIES_MOLECULES: name=N ...`` into ``{name: N}``."""
+    counts = {}
+    for tok in meta.get("SPECIES_MOLECULES", "").split():
+        if "=" in tok:
+            name, n = tok.split("=", 1)
+            counts[name] = int(n)
+    return counts
+
+
+def header_unit_system(header: dict) -> str | None:
+    """Unit system stated by an OCTP 2.0 header, or ``None`` (OCTP 1.x file)."""
+    if "LAMMPS_UNITS" in header["meta"]:
+        return header["meta"]["LAMMPS_UNITS"].split()[0].lower()
+    for note in header["notes"]:  # GROMACS module: "Time is in ps ... nm^2" notes
+        if note.startswith("NOTE: Time is in ps"):
+            return "gromacs"
+    return None
+
+
 # ─── main class ──────────────────────────────────────────────────────────────
 
 class PP_OCTP:
@@ -52,7 +140,17 @@ class PP_OCTP:
     groups:
         OCTP group names in any order, e.g. ``['wat', 'Na', 'OH', 'SCN']``.
     dt:
-        Timestep (fs).  Converts LAMMPS step numbers to physical time.
+        Timestep in native time units (fs for LAMMPS ``real``).  Converts step
+        numbers to time for the thermo plots.
+    units:
+        Unit system of the simulation: a LAMMPS ``units`` style (``lj``, ``real``,
+        ``metal``, ``si``, ``cgs``, ``electron``, ``micro``, ``nano``) or ``gromacs``.
+        OCTP 2.0 files state their unit system in the header, which takes precedence.
+        If not given, it is read from the simulation log (``units`` command in
+        ``log.lammps``, or a GROMACS ``md.log``), else ``real`` is assumed.
+    output_units:
+        Unit system of :meth:`store` and :meth:`results_in`: ``si`` (default) or any
+        name accepted by ``units``.  Results are always computed in SI internally.
     plotting:
         When ``True`` every method that supports it will create and display
         an interactive Plotly figure.
@@ -72,6 +170,8 @@ class PP_OCTP:
         dt: float = 1.0,
         plotting: bool = False,
         figures: dict | None = None,
+        units: str | None = None,
+        output_units: str = "si",
     ) -> None:
         self.f_folder = Path(folder)
         self.f_runs = list(f_runs)
@@ -82,6 +182,16 @@ class PP_OCTP:
         self.groups = list(groups)
         self.plotting = plotting
         self.dt = dt
+        if units is not None and units.strip().lower() not in UNIT_SYSTEMS:
+            raise ValueError(f"Unknown units '{units}'; expected one of {UNIT_SYSTEMS}")
+        self.units_arg = units.strip().lower() if units is not None else None
+        self.units_name = self.units_arg or "real"   # resolved in mandatory_properties()
+        self.units = unit_system(self.units_name)
+        self.units_source = "units argument" if units is not None else "default"
+        if output_units.strip().lower() not in ("si",) + UNIT_SYSTEMS:
+            raise ValueError(f"Unknown output_units '{output_units}'; expected 'si' or one "
+                             f"of {UNIT_SYSTEMS}")
+        self.output_units = output_units.strip().lower()
 
         self.results = pd.DataFrame()
         self.results["Legend"] = ["Mean", "std", "# success"]
@@ -170,11 +280,10 @@ class PP_OCTP:
         This is called automatically by every optional method if it has not
         yet been run.
         """
-        # Volume and box size
-        volume = np.array([
-            _core.parse_volume_density(str(self.f_file[i] / self.f_V)) * 1e-30
-            for i in range(len(self.f_file))
-        ])
+        self._resolve_units()
+
+        # Volume and box size: volume file, else OCTP 2.0 header (#MEAN_VOLUME_NM3)
+        volume = np.array([self._run_volume(i) for i in range(len(self.f_file))])
         box_length = volume ** (1 / 3)
         self.volume = volume
         self.box_length = box_length
@@ -213,7 +322,7 @@ class PP_OCTP:
             fig = self._get_fig("temperature NVT")
             fig.update_layout(
                 title="temperature NVT",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="temperature (K)",
             )
             self._show("temperature NVT")
@@ -221,10 +330,19 @@ class PP_OCTP:
         self.temperature = temperature
         self.results["Temperature/[K]"] = [float(np.mean(temperature)), float(np.std(temperature)), len(self.f_file)]
 
-        # Particle counts from first run's log file
+        # Particle counts: OCTP 2.0 header (#SPECIES_MOLECULES, molecules per species) if
+        # available, else the number of atoms per group from the first run's LAMMPS log
+        # (correct for OCTP 1.x, whose MSDs are summed over atoms)
+        counts = self._header_species_counts(0)
         particle_count_per_group = np.zeros(len(self.groups))
-        for i, group in enumerate(self.groups):
-            particle_count_per_group[i] = _core.read_group_count(str(self.f_file[0] / self.f_log), group)
+        if counts and all(g in counts for g in self.groups):
+            for i, group in enumerate(self.groups):
+                particle_count_per_group[i] = counts[group]
+            self.N_source = "SPECIES_MOLECULES header"
+        else:
+            for i, group in enumerate(self.groups):
+                particle_count_per_group[i] = _core.read_group_count(str(self.f_file[0] / self.f_log), group)
+            self.N_source = "log file group atom count"
         self.N_per_group = particle_count_per_group
         self.N_tot = float(np.sum(particle_count_per_group))
 
@@ -232,6 +350,83 @@ class PP_OCTP:
             self.results["Number of " + group] = [particle_count_per_group[i], 0, len(self.f_file)]
 
         self.mandatory_ran = True
+
+    # ── OCTP 2.0 headers and unit systems ────────────────────────────────────
+
+    def _octp_files(self, i: int) -> list[Path]:
+        """Existing OCTP MSD output files of run *i*."""
+        names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT)
+        return [self.f_file[i] / n for n in names if (self.f_file[i] / n).is_file()]
+
+    def _header_species_counts(self, i: int) -> dict:
+        for path in (self.f_file[i] / self.f_Ds, self.f_file[i] / self.f_DO):
+            if path.is_file():
+                counts = _species_counts(read_octp_header(path)["meta"])
+                if counts:
+                    return counts
+        return {}
+
+    def _log_unit_system(self, i: int) -> str | None:
+        """Unit system from the simulation log of run *i* (LAMMPS log or GROMACS md.log)."""
+        for name in dict.fromkeys((self.f_log, Path("log.lammps"), Path("md.log"))):
+            path = self.f_file[i] / name
+            if path.is_file():
+                style = _core.read_unit_style(str(path))
+                if style:
+                    return style
+        return None
+
+    def _resolve_units(self) -> None:
+        """Pick the unit system of the simulation.
+
+        1. the OCTP 2.0 file headers (written by the simulation itself),
+        2. the ``units`` argument,
+        3. the simulation log (``units`` command in log.lammps, or a GROMACS md.log),
+        4. ``real`` (OCTP 1.x default), with a warning.
+        """
+        from_header = None
+        for path in self._octp_files(0):
+            from_header = header_unit_system(read_octp_header(path))
+            if from_header:
+                break
+        from_log = self._log_unit_system(0)
+        if from_header and self.units_arg and from_header != self.units_arg:
+            warnings.warn(f"units='{self.units_arg}' differs from the OCTP file headers "
+                          f"('{from_header}'); using '{from_header}'.")
+        if self.units_arg and from_log and from_log != self.units_arg and not from_header:
+            warnings.warn(f"units='{self.units_arg}' differs from the simulation log "
+                          f"('{from_log}'); using units='{self.units_arg}' as requested.")
+        name = from_header or self.units_arg or from_log
+        if name is None:
+            warnings.warn("Unit system not found in OCTP headers or log files and no units "
+                          "argument given; assuming LAMMPS 'real' units.")
+            name = "real"
+        self.units_name = name
+        self.units_source = ("OCTP header" if from_header else "units argument"
+                             if self.units_arg else "log file" if from_log else "default")
+        self.units = unit_system(name)
+        if self.units["reduced"]:
+            warnings.warn("LAMMPS lj (reduced) units: results are reported in reduced units, "
+                          "the SI unit labels of the result keys do not apply.")
+
+    def _file_units(self, header: dict) -> dict:
+        """Unit system of one OCTP file (its own header, else the resolved system)."""
+        return unit_system(header_unit_system(header) or self.units_name)
+
+    def _run_volume(self, i: int) -> float:
+        """Box volume (m^3) of run *i*."""
+        if (self.f_file[i] / self.f_V).is_file():
+            return _core.parse_volume_density(str(self.f_file[i] / self.f_V)) * self.units["volume_m3"]
+        for path in self._octp_files(i):
+            meta = read_octp_header(path)["meta"]
+            if "MEAN_VOLUME_NM3" in meta:
+                return float(meta["MEAN_VOLUME_NM3"].split()[0]) * 1e-27
+            if "MEAN_VOLUME_SIGMA3" in meta:  # lj units
+                return float(meta["MEAN_VOLUME_SIGMA3"].split()[0])
+        raise FileNotFoundError(
+            f"No volume file ({self.f_file[i] / self.f_V}) and no #MEAN_VOLUME_NM3 header "
+            f"in the OCTP files of {self.f_file[i]}"
+        )
 
     # ── convenience wrapper kept for backward compatibility ───────────────────
 
@@ -324,7 +519,7 @@ class PP_OCTP:
             fig = self._get_fig(f"{property} {ensemble}")
             fig.update_layout(
                 title=f"{property} ({ensemble})",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title=property,
             )
             self._show(f"{property} {ensemble}")
@@ -355,7 +550,7 @@ class PP_OCTP:
         pressure_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
-            pressure_i = np.array(data["c_P"]) * co.atm
+            pressure_i = np.array(data["c_P"]) * self.units["pressure_pa"]
             pressure_list.append(float(np.mean(pressure_i)))
 
             if print_per_run:
@@ -388,7 +583,7 @@ class PP_OCTP:
             fig = self._get_fig("pressure")
             fig.update_layout(
                 title="pressure",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="pressure (bar)",
             )
             self._show("pressure")
@@ -401,7 +596,7 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         filter_time: float | None = None,
-        unit_conversion: float = 4.184,
+        unit_conversion: float | None = None,
         print_per_run: bool = False,
     ) -> None:
         """Compute average total energy (kJ).
@@ -417,7 +612,7 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
-        conversion_factor = unit_conversion
+        conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
         total_energy_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
@@ -454,7 +649,7 @@ class PP_OCTP:
             fig = self._get_fig("total energy")
             fig.update_layout(
                 title="total energy",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="total energy (kJ)",
             )
             self._show("total energy")
@@ -467,7 +662,7 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         filter_time: float | None = None,
-        unit_conversion: float = 4.184,
+        unit_conversion: float | None = None,
         print_per_run: bool = False,
     ) -> None:
         """Compute average potential energy (kJ).
@@ -483,7 +678,7 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
-        conversion_factor = unit_conversion
+        conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
         potential_energy_list = []
         for i in range(len(self.f_file)):
             data = _core.parse_thermoprop(str(self.f_file[i] / self.f_thermo_prop_nvt))
@@ -520,7 +715,7 @@ class PP_OCTP:
             fig = self._get_fig("potential energy")
             fig.update_layout(
                 title="potential energy",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="potential energy (kJ)",
             )
             self._show("potential energy")
@@ -713,7 +908,7 @@ class PP_OCTP:
                 )
                 self.figures[figure_name].update_layout(
                     title=figure_name,
-                    xaxis_title="Radius (Å)",
+                    xaxis_title=f"Radius ({self.units['length_label']})",
                 )
                 self.figures[figure_name].update_yaxes(
                     title_text="g(r)", secondary_y=False
@@ -759,7 +954,8 @@ class PP_OCTP:
                     radius = radius_new
                     radial_distribution = radial_distribution_new
 
-                number_density = self.N_per_group[self.groups.index(solvent)] / (self.volume[k] * 1e30)
+                number_density = self.N_per_group[self.groups.index(solvent)] / (
+                    self.volume[k] / self.units["volume_m3"])
 
                 coordination_run = 4.0 * np.pi * number_density * inter.cumulative_simpson(
                     radius ** 2 * radial_distribution, x=radius
@@ -792,7 +988,8 @@ class PP_OCTP:
             position_rep = self.repacking_results(coordination_position)
             value_rep = self.repacking_results(coordination_value)
             self.results[f"Coord Number location {group}-{solvent} in m"] = [
-                position_rep[0] * 1e-10, position_rep[1] * 1e-10, len(self.f_file)
+                position_rep[0] * self.units["length_m"], position_rep[1] * self.units["length_m"],
+                len(self.f_file)
             ]
             self.results[f"Coord Number value {group}-{solvent}"] = value_rep
 
@@ -858,7 +1055,8 @@ class PP_OCTP:
                 # Calculate coordination number for solvent pairs
                 if solvent in [group1, group2]:
                     solvent_group = group1 if group1 == solvent else group2
-                    number_density = self.N_per_group[self.groups.index(solvent_group)] / (self.volume[k] * 1e30)
+                    number_density = self.N_per_group[self.groups.index(solvent_group)] / (
+                        self.volume[k] / self.units["volume_m3"])
                     
                     coord_run = 4.0 * np.pi * number_density * inter.cumulative_trapezoid(
                         radius_common ** 2 * radial_distribution, x=radius_common, initial=0.0
@@ -992,7 +1190,11 @@ class PP_OCTP:
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
             time = np.array(data["Time"])
-            conversion_factor = 1e-3 * 1.01325e-7 / self.temperature[i]
+            # OCTP LAMMPS: slope/T in pressure*time units; the OCTP GROMACS module
+            # already applies the SI prefactor (slope/T in Pa*s)
+            file_units = self._file_units(read_octp_header(self.f_file[i] / self.f_visc))
+            conversion_factor = (1.0 if file_units["name"] == "gromacs"
+                                 else file_units["viscosity"]) / self.temperature[i]
 
             msd_key = msd_type
             if not msd_key.startswith("MSD_"):
@@ -1022,8 +1224,8 @@ class PP_OCTP:
             fig = self._get_fig(f"viscosity {msd_type}")
             fig.update_layout(
                 title=f"viscosity {msd_type}",
-                xaxis_title="time (fs)",
-                yaxis_title="MSD pressure fluctuations (Pa·s·fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
+                yaxis_title=f"MSD pressure fluctuations (Pa·s·{self.units['time_label']})",
                 xaxis_type="log",
                 yaxis_type="log",
             )
@@ -1056,7 +1258,8 @@ class PP_OCTP:
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            conversion_factor = 6.9477e4 / (self.temperature[i] ** 2)
+            file_units = self._file_units(read_octp_header(self.f_file[i] / self.f_conT))
+            conversion_factor = file_units["thermal_conductivity"] / (self.temperature[i] ** 2)
 
             diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
             thermal_conductivity[i] = diffusion_coefficient * conversion_factor
@@ -1081,7 +1284,7 @@ class PP_OCTP:
             fig = self._get_fig("thermal conductivity")
             fig.update_layout(
                 title="thermal conductivity",
-                xaxis_title="time (fs)",
+                xaxis_title=f"time ({self.units['time_label']})",
                 yaxis_title="MSD heat flux fluctuations (W·fs/m/K)",
                 xaxis_type="log",
                 yaxis_type="log",
@@ -1122,20 +1325,23 @@ class PP_OCTP:
             xi = 2.837297
             yh_correction = xi * co.k * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
 
-        angstrom_to_meter = 1e-10
-        femtosecond_to_second = 1e-15
-
         for j, group in enumerate(self.groups):
             particle_count = self.N_per_group[j]
             self_diffusivity = np.zeros(len(self.f_file))
 
             for i in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
+                header = read_octp_header(self.f_file[i] / self.f_Ds)
+                file_units = self._file_units(header)
                 time = np.array(data["Time"])
-                mean_squared_displacement = np.array(data[f"MSD__{group}"])/particle_count
+                # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
+                divisor = 1.0 if header["meta"].get("MSD_DIVIDED_BY") == "N_i" else particle_count
+                mean_squared_displacement = np.array(data[f"MSD__{group}"]) / divisor
 
-                conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
-                diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, min_displacement=min_displacement)
+                conversion_factor = file_units["diffusivity"]
+                diffusion_coefficient, time_fit, fit = self.diff_calculator(
+                    time, mean_squared_displacement,
+                    min_displacement=min_displacement / file_units["length_m"])
                 self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
 
                 if print_per_run:
@@ -1160,7 +1366,7 @@ class PP_OCTP:
                 fig = self._get_fig(fig_name)
                 fig.update_layout(
                     title=fig_name,
-                    xaxis_title="time (fs)",
+                    xaxis_title=f"time ({self.units['time_label']})",
                     yaxis_title=f"msd {group} (Å²)",
                     xaxis_type="log",
                     yaxis_type="log",
@@ -1197,8 +1403,6 @@ class PP_OCTP:
             self.mandatory_properties()
 
         total_particle_count = self.N_tot
-        angstrom_to_meter = 1e-10
-        femtosecond_to_second = 1e-15
 
         for i, group1 in enumerate(self.groups):
             for j_offset in range(len(self.groups) - i):
@@ -1207,21 +1411,28 @@ class PP_OCTP:
 
                 for k in range(len(self.f_file)):
                     data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
+                    header = read_octp_header(self.f_file[k] / self.f_DO)
+                    file_units = self._file_units(header)
+                    # OCTP 2.0 MSDs are already divided by N_total (#MSD_DIVIDED_BY: N_total)
+                    divisor = (1.0 if header["meta"].get("MSD_DIVIDED_BY") == "N_total"
+                               else total_particle_count)
                     time = np.array(data["Time"])
 
                     key = f"MSD__{group1}_{group2}"
                     alt = f"MSD__{group2}_{group1}"
                     if key in data:
-                        diffusivity_data = np.array(data[key])/total_particle_count
+                        diffusivity_data = np.array(data[key]) / divisor
                     elif alt in data:
-                        diffusivity_data = np.array(data[alt])/total_particle_count
+                        diffusivity_data = np.array(data[alt]) / divisor
                     else:
                         raise KeyError(
                             f"Onsager column not found for {group1}-{group2}"
                         )
 
-                    conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
-                    diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, min_displacement=min_displacement)
+                    conversion_factor = file_units["diffusivity"]
+                    diffusion_coefficient, time_fit, fit = self.diff_calculator(
+                        time, diffusivity_data,
+                        min_displacement=min_displacement / file_units["length_m"])
                     onsager_coefficient[k] = diffusion_coefficient * conversion_factor
 
                     if print_per_run:
@@ -1246,7 +1457,7 @@ class PP_OCTP:
                     fig = self._get_fig(fig_name)
                     fig.update_layout(
                         title=fig_name,
-                        xaxis_title="time (fs)",
+                        xaxis_title=f"time ({self.units['time_label']})",
                         yaxis_title=f"msd {group1} {group2} (Å²)",
                         xaxis_type="log",
                         yaxis_type="log",
@@ -1257,21 +1468,60 @@ class PP_OCTP:
 
     # ── output ────────────────────────────────────────────────────────────────
 
+    def results_in(self, output_units: str | None = None) -> pd.DataFrame:
+        """Return the results converted to *output_units* (default: ``self.output_units``).
+
+        ``si`` returns the internal SI results.  Any other unit system relabels and
+        rescales every ``name/[SI unit]`` column (mean and std); dimensionless and
+        concentration columns are unchanged.  ``lj`` output is only possible for
+        simulations in lj units (and lj simulations can only be reported in lj).
+        """
+        target = (output_units or self.output_units).strip().lower()
+        sim_reduced = bool(self.units["reduced"])
+        if target == "si":
+            if not sim_reduced:
+                return self.results.copy()
+            target = "lj"  # reduced results carry no SI meaning
+        u = unit_system(target)
+        if u["reduced"] != sim_reduced:
+            raise ValueError("lj (reduced) output requires a simulation in lj units, and an "
+                             "lj simulation can only be reported in lj units.")
+        labels = {k[:-6]: v for k, v in u.items() if k.endswith("_label")}
+        out = pd.DataFrame({"Legend": self.results["Legend"]})
+        for col in self.results.columns:
+            if col == "Legend":
+                continue
+            values = list(self.results[col])
+            name, sep, unit = col.rpartition("/[")
+            unit = unit.rstrip("]")
+            if sep and unit == "K" and u["reduced"]:
+                col = f"{name}/[epsilon/k_B]"
+            elif sep and unit in _SI_LABELS:
+                key, template = _SI_LABELS[unit]
+                factor = 1.0 if u["reduced"] else u[key]
+                values[0] = values[0] / factor
+                values[1] = values[1] / factor
+                col = f"{name}/[{template.format(**labels)}]"
+            out[col] = values
+        return out
+
     def store(
         self,
         location: str | Path | None = None,
         name: str = "postprocessed",
         for_excel: bool = False,
+        output_units: str | None = None,
     ) -> None:
-        """Save the results DataFrame to CSV (default) or Excel."""
+        """Save the results to CSV (default) or Excel in *output_units* (default: SI)."""
         if location is None:
             location = self.f_folder
         else:
             location = Path(location)
+        table = self.results_in(output_units)
         if for_excel:
-            self.results.to_excel(str(location / f"{name}.xlsx"))
+            table.to_excel(str(location / f"{name}.xlsx"))
         else:
-            self.results.to_csv(str(location / f"{name}.csv"), index=False)
+            table.to_csv(str(location / f"{name}.csv"), index=False)
 
     # ── core numerical methods ────────────────────────────────────────────────
 

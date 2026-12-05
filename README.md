@@ -73,6 +73,49 @@ octp.biassed_random_walk(mixture, "Experiments_total.xlsx")
 mixture.store()   # writes postprocessed.csv next to the data folder
 ```
 
+## OCTP 2.0 output files (LAMMPS `ordern/*` fixes and GROMACS)
+
+OCTP 2.0 output files carry a self-describing header (`#NOTE:` lines with units and
+SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
+`#MEAN_VOLUME_NM3` and `#MSD_DIVIDED_BY`). `PP_OCTP` detects this automatically:
+
+- **Normalisation** — diffusion and Onsager MSDs that are already divided by the number of
+  molecules (`#MSD_DIVIDED_BY: N_i` / `N_total`) are not divided again.
+- **Molecule counts** — `N_i` (and `N_tot`) come from `#SPECIES_MOLECULES` (molecules per
+  species) instead of the atom count of the group in the LAMMPS log; used by
+  `cond_NE`, `cond_Ons` and `biassed_random_walk` as well.
+- **Units** — the unit system is read from the header (`#LAMMPS_UNITS`, GROMACS notes).
+- **Volume** — taken from `#MEAN_VOLUME_NM3` when no `volume.dat` is present.
+
+The temperature still comes from the thermo file (`thermo_prop`, column `c_T`).
+OCTP 1.x files (no such header) are processed exactly as before (raw MSDs, LAMMPS
+`real` units, `N_i` = atoms per group from the log file). `octp_pp.read_octp_header(path)`
+returns the parsed header.
+
+## Unit systems
+
+All LAMMPS `units` styles (`lj`, `real`, `metal`, `si`, `cgs`, `electron`, `micro`,
+`nano`) and `gromacs` (nm, ps, kJ/mol, bar, e) are supported. They are defined in the
+Rust core (`src/units.rs`) with the typed SI quantities of the
+[`quantity`](https://crates.io/crates/quantity) crate (the units library of FeOs):
+every conversion factor (diffusivity, viscosity, thermal and electrical conductivity,
+volume, pressure, energy) is derived from the base units of the style, with the
+dimensional analysis checked at compile time.
+
+```python
+mixture = octp.PP_OCTP("data", runs, groups=["wat", "met"], dt=1, units="metal")
+octp.unit_system("real")["viscosity"]   # 1.01325e-10 Pa*s per atm*fs
+```
+
+The simulation unit system is chosen in this order: the OCTP 2.0 file headers, the
+`units` argument, the simulation log (the `units` command echoed in `log.lammps`, or a
+GROMACS `md.log`; see `filenames(log=...)`), and finally `real` with a warning.
+
+Results are computed in SI. `output_units` (default `"si"`) selects the unit system of
+`store()` and `results_in()`; e.g. `mixture.store(output_units="metal")` writes
+`Viscosity shear/[bar*ps]`, `Self diffusivity wat/[Angstrom^2/ps]`, ... For `lj`
+simulations the results stay in reduced units (and are labelled as such).
+
 ## Physical-property helpers (`octp_pp.helpers`)
 
 All functions are vectorised and delegate to the Rust core.
