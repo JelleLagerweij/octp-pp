@@ -10,7 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.29.2", features = ["extension-module"] }
 ndarray = "0.17.2"
-quantity = "0.16"
 
 [dev-dependencies]
 approx = "0.5"

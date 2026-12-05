@@ -3,8 +3,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::fs;
 
-mod units;
-
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 /// Ordinary-least-squares slope and intercept for (x, y) pairs.
@@ -907,8 +905,6 @@ fn molality_to_mole_fraction(molality: Vec<f64>, molecular_weight: f64) -> Vec<f
 #[pymodule]
 fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_octp_file, m)?)?;
-    m.add_function(wrap_pyfunction!(units::unit_system, m)?)?;
-    m.add_function(wrap_pyfunction!(units::read_unit_style, m)?)?;
     m.add_function(wrap_pyfunction!(parse_thermoprop, m)?)?;
     m.add_function(wrap_pyfunction!(parse_volume_density, m)?)?;
     m.add_function(wrap_pyfunction!(parse_bond_angle, m)?)?;
