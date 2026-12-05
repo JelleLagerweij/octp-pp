@@ -1,6 +1,6 @@
 [package]
 name = "octp-pp"
-version = "0.2.7"
+version = "0.0.0"  # untagged OCTP 2.0 development branch: set the release version (0.3.0 or 1.0.0) before tagging
 edition = "2024"
 
 [lib]
