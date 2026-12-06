@@ -63,15 +63,73 @@ mixture.onsager_coeff()
 mixture.coord_number(solvent="wat", interpolate_spline=3)  # RDF with interpolation
 mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
 
-# Conductivity
-mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
-mixture.electrical_conductivity(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
+# Conductivity: from the OCTP dipole MSD file (electricalconductivity.dat) ...
+mixture.electrical_conductivity()
+# ... or from the Onsager coefficients / self-diffusivities
+mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
+mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
 
 # BRW correction (requires experimental Excel file)
 octp.biassed_random_walk(mixture, "Experiments_total.xlsx")
 
 mixture.store()   # writes postprocessed.csv next to the data folder
 ```
+
+## OCTP 2.0 output files (LAMMPS `ordern/*` fixes and GROMACS)
+
+OCTP 2.0 output files carry a self-describing header (`#OCTP_VERSION:`, `#NOTE:` lines with units and
+SI conversion factors, then `#KEY: value` metadata such as `#SPECIES_MOLECULES`,
+`#MEAN_VOLUME_NM3` and `#MSD_DIVIDED_BY`). `PP_OCTP` detects this automatically:
+
+- **Normalisation** — diffusion and Onsager MSDs that are already divided by the number of
+  molecules (`#MSD_DIVIDED_BY: N_i` / `N_total`) are not divided again.
+- **Molecule counts** — `N_i` (and `N_tot`) come from `#SPECIES_MOLECULES` (molecules per
+  species) instead of the atom count of the group in the LAMMPS log; used by
+  `cond_NE`, `cond_Ons` and `biassed_random_walk` as well.
+- **Units** — the unit system is read from the header (`#LAMMPS_UNITS`, GROMACS notes).
+- **Volume** — taken from `#MEAN_VOLUME_NM3` when no `volume.dat` is present.
+
+Thermo data (temperature, pressure, energies, density) comes from the simulation code's
+own output, one file per phase (`thermo_prop_npt/nvt/nve`): LAMMPS `fix ave/time` files
+(default `<ensemble>_prod.dat`, columns `c_T`, `c_P`, `v_TotEn`, `v_PotEn`) or, for GROMACS
+output, `gmx energy` files (default `<ensemble>_prod.xvg`, terms Temperature, Pressure,
+Total Energy, Potential, Density; also available under the LAMMPS-style names). For
+example, after the GROMACS production run:
+
+```bash
+printf "Temperature\nPressure\nPotential\nTotal-Energy\nConserved-En.\nVolume\nDensity\n\n" \
+    | gmx energy -f nvt_prod.edr -o nvt_prod.xvg
+```
+**OCTP 1.x output is not supported by this version.** Every OCTP 2.0 file starts with
+`#OCTP_VERSION: 2.0.0`; files without it (and without an OCTP 2.0 unit header) raise an
+`OCTPFormatError` explaining that OCTP 1.x LAMMPS output needs octp-pp 0.2.7
+(`pip install "octp-pp==0.2.7"`). Output of a newer OCTP major version asks to update
+octp-pp. `octp_pp.read_octp_header(path)` returns the parsed header and
+`octp_pp.octp_version(header)` the format version.
+
+## Unit systems
+
+All LAMMPS `units` styles (`lj`, `real`, `metal`, `si`, `cgs`, `electron`, `micro`,
+`nano`) and `gromacs` (nm, ps, kJ/mol, bar, e) are supported. They are defined in the
+Rust core (`src/units.rs`) with the typed SI quantities of the
+[`quantity`](https://crates.io/crates/quantity) crate (the units library of FeOs):
+every conversion factor (diffusivity, viscosity, thermal and electrical conductivity,
+volume, pressure, energy) is derived from the base units of the style, with the
+dimensional analysis checked at compile time.
+
+```python
+mixture = octp.PP_OCTP("data", runs, groups=["wat", "met"], dt=1, units="metal")
+octp.unit_system("real")["viscosity"]   # 1.01325e-10 Pa*s per atm*fs
+```
+
+The simulation unit system is chosen in this order: the OCTP 2.0 file headers, the
+`units` argument, the simulation log (the `units` command echoed in `log.lammps`, or a
+GROMACS `md.log`; see `filenames(log=...)`), and finally `real` with a warning.
+
+Results are computed in SI. `output_units` (default `"si"`) selects the unit system of
+`store()` and `results_in()`; e.g. `mixture.store(output_units="metal")` writes
+`Viscosity shear/[bar*ps]`, `Self diffusivity wat/[Angstrom^2/ps]`, ... For `lj`
+simulations the results stay in reduced units (and are labelled as such).
 
 ## Physical-property helpers (`octp_pp.helpers`)
 
@@ -126,8 +184,10 @@ print(hf.DELTA_HOP)
 | `onsager_coeff(box_size_check, ...)` | Onsager cross-coefficients (m²/s) |
 | `coord_number(solvent, interpolate_spline, ...)` | Coordination number from RDF with interpolation |
 | `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
-| `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties with time-based filtering |
-| `electrical_conductivity(ion_names, ion_charges, method, ...)` | Electrical conductivity (S/m) with Nernst-Einstein or direct methods |
+| `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties (LAMMPS fix ave/time or GROMACS .xvg) with time-based filtering |
+| `pressure / tot_energy / pot_energy(ensemble="nvt", ...)` | Mean pressure / total / potential energy of the NPT, NVT or NVE phase (e.g. NVE energy conservation) |
+| `electrical_conductivity(plotting, print_per_run)` | Electrical conductivity (S/m) from the OCTP dipole MSD file (`electricalconductivity.dat`) |
+| `electrical_conductivity_from_onsager(ion_names, ion_charges, method)` | Electrical conductivity (S/m) from Onsager coefficients ("direct") or self-diffusivities (Nernst-Einstein) |
 | `store(location, name, for_excel)` | Save `results` DataFrame to CSV / Excel |
 
 All optional methods call `mandatory_properties()` automatically if it has not yet been run.

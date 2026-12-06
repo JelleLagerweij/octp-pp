@@ -1,0 +1,16 @@
+#NOTE: Time is in fs and MSDs are in Angstrom^2 (1 Angstrom^2/fs = 1e-05 m^2/s).
+#NOTE: Diffusion MSDs should be divided by N_i (molecules of species i); factors 6 (all) and 2 (x, y, z) are already applied.
+#LAMMPS_UNITS: real
+#MEAN_VOLUME_NM3: 23.74463325
+#SPECIES_MOLECULES: wat=250 met=250
+#Time	MSD__wat	MSD__met	
+ 100 9.5734 7.30068
+ 200 22.4772 19.7762
+ 300 34.1632 31.5213
+ 400 43.2656 40.7427
+ 500 50.6945 47.9002
+ 600 56.803 54.398
+ 700 62.6649 60.2568
+ 800 69.3891 65.2056
+ 900 75.954 70.0793
+ 1000 82.8339 74.7343

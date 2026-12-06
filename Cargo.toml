@@ -1,6 +1,6 @@
 [package]
 name = "octp-pp"
-version = "0.2.6"
+version = "0.0.0"  # untagged OCTP 2.0 development branch: set the release version (0.3.0 or 1.0.0) before tagging
 edition = "2024"
 
 [lib]
@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.29.2", features = ["extension-module"] }
 ndarray = "0.17.2"
+quantity = "0.16"
 
 [dev-dependencies]
 approx = "0.5"
