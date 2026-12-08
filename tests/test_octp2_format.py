@@ -140,6 +140,20 @@ def test_gromacs_thermo_from_gmx_energy_xvg():
     assert pp.results_in("gromacs")["Pressure/[bar]"][0] == pytest.approx(-334.952, rel=1e-5)
 
 
+def test_lammps_real_energies_are_stored_in_kj_per_mol(tmp_path):
+    """LAMMPS real thermo energies (kcal/mol) are stored converted to kJ/mol, like the plots."""
+    import shutil
+    shutil.copytree(DATA / "lammps_real" / "run_1", tmp_path / "run_1")
+    (tmp_path / "run_1" / "nvt_prod.dat").write_text(
+        "# Time-averaged data for fix AveAll\n# TimeStep c_T v_TotEn v_PotEn\n0 298.0 -100.0 -200.0\n10 298.0 -102.0 -204.0\n")
+    pp = octp.PP_OCTP(tmp_path, ["run_1"], groups=["wat", "met"])
+    pp.filenames(**LMP_FILES)
+    pp.tot_energy()
+    pp.pot_energy()
+    assert pp.results["Tot Energy/[kJ]"][0] == pytest.approx(-101.0 * 4.184, rel=1e-12)
+    assert pp.results["Potential Energy/[kJ]"][0] == pytest.approx(-202.0 * 4.184, rel=1e-12)
+
+
 def test_thermo_ensemble_selection_and_run_length():
     pp = _gromacs()
     pp.filenames(log="md_log.txt", thermo_prop_nve="nvt_prod.xvg")  # stand-in NVE file

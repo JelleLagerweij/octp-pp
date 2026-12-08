@@ -717,10 +717,10 @@ class PP_OCTP:
         for i in range(len(self.f_file)):
             data = self._parse_thermo(self._thermo_path(i, ensemble))
             total_energy_i = np.array(data["v_TotEn"])
-            total_energy_list.append(float(np.mean(total_energy_i)))
+            total_energy_list.append(float(np.mean(total_energy_i) * conversion_factor))
 
             if print_per_run:
-                print(f"Total energy for run {self.f_runs[i]}: {total_energy_list[-1] * conversion_factor:.6e} kJ")
+                print(f"Total energy for run {self.f_runs[i]}: {total_energy_list[-1]:.6e} kJ")
 
             if self.plotting or plotting:
                 time = np.array(data["time"])
