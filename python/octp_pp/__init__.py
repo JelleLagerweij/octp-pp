@@ -86,6 +86,13 @@ def unit_system(name: str) -> dict:
     return _UNIT_CACHE[key]
 
 
+def parse_octp(path: str | Path) -> dict:
+    """Columns of an OCTP output file: ``.dat`` (``#Time`` header line) or GROMACS-style
+    ``.xvg`` (first column ``Time``, the others named by their ``@ sN legend``)."""
+    path = str(path)
+    return dict(_core.parse_xvg(path) if path.endswith(".xvg") else _core.parse_octp_file(path))
+
+
 def read_octp_header(path: str | Path) -> dict:
     """Return the OCTP 2.0 header of an output file.
 
@@ -96,6 +103,8 @@ def read_octp_header(path: str | Path) -> dict:
     with open(path, encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             line = raw.strip()
+            if line.startswith("@"):
+                continue  # xvg title, axis and legend lines
             if line.startswith("#Time") or (line and not line.startswith("#") and out["notes"]):
                 break
             if not line.startswith("#"):
@@ -515,11 +524,19 @@ class PP_OCTP:
     def _octp_files(self, i: int) -> list[Path]:
         """Existing OCTP MSD output files of run *i*."""
         names = (self.f_Ds, self.f_DO, self.f_visc, self.f_conT, self.f_soret, self.f_econd)
-        return [self.f_file[i] / n for n in names if (self.f_file[i] / n).is_file()]
+        return [p for p in (self._octp(i, n) for n in names) if p.is_file()]
+
+    def _octp(self, i: int, name: Path) -> Path:
+        """OCTP output file *name* of run *i*; a missing ``.dat`` falls back to the
+        ``.xvg`` of the same name (GROMACS Order-n module output in xvg style)."""
+        path = self.f_file[i] / name
+        if not path.is_file() and path.suffix == ".dat" and path.with_suffix(".xvg").is_file():
+            return path.with_suffix(".xvg")
+        return path
 
     def _header_species_counts(self, i: int) -> dict:
-        for path in (self.f_file[i] / self.f_Ds, self.f_file[i] / self.f_DO,
-                     self.f_file[i] / self.f_soret):
+        for path in (self._octp(i, self.f_Ds), self._octp(i, self.f_DO),
+                     self._octp(i, self.f_soret)):
             if path.is_file():
                 counts = _species_counts(read_octp2_header(path)["meta"])
                 if counts:
@@ -1299,11 +1316,11 @@ class PP_OCTP:
         viscosity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
-            data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
+            data = parse_octp(self._octp(i, self.f_visc))
             time = np.array(data["Time"])
             # OCTP LAMMPS: slope/T in pressure*time units; the OCTP GROMACS module
             # already applies the SI prefactor (slope/T in Pa*s)
-            file_units = self._file_units(read_octp2_header(self.f_file[i] / self.f_visc))
+            file_units = self._file_units(read_octp2_header(self._octp(i, self.f_visc)))
             conversion_factor = (1.0 if file_units["name"] == "gromacs"
                                  else file_units["viscosity"]) / self.temperature[i]
 
@@ -1372,10 +1389,10 @@ class PP_OCTP:
         thermal_conductivity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
-            data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
+            data = parse_octp(self._octp(i, self.f_conT))
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            file_units = self._file_units(read_octp2_header(self.f_file[i] / self.f_conT))
+            file_units = self._file_units(read_octp2_header(self._octp(i, self.f_conT)))
             conversion_factor = file_units["thermal_conductivity"] / (self.temperature[i] ** 2)
 
             slope, slope_error, time_fit, fit = self.diff_calculator(
@@ -1430,9 +1447,9 @@ class PP_OCTP:
             l_iq = np.zeros(len(self.f_file))
             l_iq_error = np.zeros(len(self.f_file))
             for i in range(len(self.f_file)):
-                path = self.f_file[i] / self.f_soret
+                path = self._octp(i, self.f_soret)
                 file_units = self._file_units(read_octp2_header(path))
-                data = _core.parse_octp_file(str(path))
+                data = parse_octp(path)
                 time = np.array(data["Time"])
                 msd_iq = np.array(data[f"{prefix}{group}_q"])
                 slope, slope_error, time_fit, fit = self.diff_calculator(
@@ -1523,8 +1540,8 @@ class PP_OCTP:
         # per-molecule MSDs (native units) of every run and group
         msd_runs = []
         for i in range(n_runs):
-            data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
-            header = read_octp2_header(self.f_file[i] / self.f_Ds)
+            data = parse_octp(self._octp(i, self.f_Ds))
+            header = read_octp2_header(self._octp(i, self.f_Ds))
             file_units = self._file_units(header)
             # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
             per_molecule = header["meta"].get("MSD_DIVIDED_BY") == "N_i"
@@ -1646,8 +1663,8 @@ class PP_OCTP:
                 onsager_error = np.zeros(len(self.f_file))
 
                 for k in range(len(self.f_file)):
-                    data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
-                    header = read_octp2_header(self.f_file[k] / self.f_DO)
+                    data = parse_octp(self._octp(k, self.f_DO))
+                    header = read_octp2_header(self._octp(k, self.f_DO))
                     file_units = self._file_units(header)
                     # OCTP 2.0 MSDs are already divided by N_total (#MSD_DIVIDED_BY: N_total)
                     divisor = (1.0 if header["meta"].get("MSD_DIVIDED_BY") == "N_total"
@@ -1935,9 +1952,9 @@ class PP_OCTP:
         conductivity = np.zeros(len(self.f_file))
         conductivity_error = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
-            path = self.f_file[i] / self.f_econd
+            path = self._octp(i, self.f_econd)
             file_units = self._file_units(read_octp2_header(path))
-            data = _core.parse_octp_file(str(path))
+            data = parse_octp(path)
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
             slope, slope_error, time_fit, fit = self.diff_calculator(
@@ -2075,7 +2092,7 @@ def read(datafile: str | Path, export: str) -> pd.DataFrame:
     The *export* argument is accepted for API compatibility but is unused
     (the Rust parser avoids temporary files entirely).
     """
-    return pd.DataFrame(_core.parse_octp_file(str(datafile)))
+    return pd.DataFrame(parse_octp(datafile))
 
 
 def biassed_random_walk(
