@@ -129,8 +129,29 @@ print(hf.DELTA_HOP)
 | `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties with time-based filtering |
 | `electrical_conductivity(ion_names, ion_charges, method, ...)` | Electrical conductivity (S/m) with Nernst-Einstein or direct methods |
 | `store(location, name, for_excel)` | Save `results` DataFrame to CSV / Excel |
+| `per_run_results()` | Per-run values and fit errors of the fitted results (DataFrame) |
 
 All optional methods call `mandatory_properties()` automatically if it has not yet been run.
+
+### Results and uncertainties
+
+`mixture.results` holds one column per property with three rows: the mean over the
+successful runs, its uncertainty (row `std`) and the number of successful runs.
+
+- Every MSD fit (viscosity, thermal conductivity, self-diffusivity, Onsager coefficients)
+  also gives a fit error: the standard error of the fitted slope, converted with the same
+  factor as the value. The Yeh-Hummer correction adds the error of the viscosity in
+  quadrature.
+- With **one** successful run, the uncertainty is the fit error of that run.
+- With **several** runs, the uncertainty is the standard deviation between the runs (as
+  in 0.2.7). With `PP_OCTP(..., error_propagation=True)` it is the fit error propagated
+  to the mean, `sqrt(sum(err_i**2)) / n`, instead. The means do not change.
+- The electrical conductivities propagate the uncertainties of the Onsager coefficients
+  or self-diffusivities they are computed from (and of the volume and temperature).
+- Neighbouring MSD points are correlated, so the fit error is a lower bound of the
+  statistical error. Prefer several independent runs.
+- `mixture.per_run_results()` returns the value and fit error of every fitted result and
+  conductivity per run (columns `result`, `run`, `value`, `fit_error`).
 
 ### Time-based Filtering
 

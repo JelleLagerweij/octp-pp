@@ -62,6 +62,17 @@ class PP_OCTP:
         same Plotly figures — replicating the matplotlib global-figure
         behaviour of the original class.  If omitted a fresh dict is created
         for this instance.
+    error_propagation:
+        Uncertainty in the ``std`` row of fitted results with two or more successful runs.
+        ``False`` (default): the standard deviation between the runs.  ``True``: the fit
+        error propagated to the mean, ``sqrt(sum(err_i**2)) / n``.  With a single run the
+        ``std`` row always holds the propagated fit error of that run.  The fit error is
+        the standard error of the slope of the MSD fit, propagated per run through the
+        unit conversions and the Yeh-Hummer correction (including the error of the
+        viscosity).  The electrical conductivities propagate the ``std`` rows of the
+        Onsager coefficients or self-diffusivities they are computed from.  Neighbouring
+        MSD points are correlated, so the fit error is a lower bound.  The per-run values
+        and fit errors are available from :meth:`per_run_results`.
     """
 
     def __init__(
@@ -72,6 +83,7 @@ class PP_OCTP:
         dt: float = 1.0,
         plotting: bool = False,
         figures: dict | None = None,
+        error_propagation: bool = False,
     ) -> None:
         self.f_folder = Path(folder)
         self.f_runs = list(f_runs)
@@ -87,6 +99,9 @@ class PP_OCTP:
         self.results["Legend"] = ["Mean", "std", "# success"]
 
         self.mandatory_ran = False
+        self.error_propagation = bool(error_propagation)
+        # per-run values and propagated fit errors of every fitted result, by result key
+        self.per_run: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
         # Shared or private figure registry.  Pass the same dict to multiple
         # instances to accumulate traces across materials (mirrors matplotlib's
@@ -988,6 +1003,7 @@ class PP_OCTP:
         
 
         viscosity = np.zeros(len(self.f_file))
+        viscosity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
@@ -999,8 +1015,10 @@ class PP_OCTP:
                 msd_key = f"MSD_{msd_type}"
             
             msd_data = np.array(data[msd_key])
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data, min_displacement=min_displacement)
+            diffusion_coefficient, slope_error, time_fit, fit = self.diff_calculator(
+                time, msd_data, min_displacement=min_displacement, return_error=True)
             viscosity[i] = diffusion_coefficient * conversion_factor
+            viscosity_error[i] = abs(slope_error * conversion_factor)
 
             if print_per_run:
                 print(f"Viscosity ({msd_type}) for run {self.f_runs[i]}: {viscosity[i]:.6e} Pa*s")
@@ -1030,7 +1048,8 @@ class PP_OCTP:
             self._show(f"viscosity {msd_type}")
         if msd_type == "all":
             self.visc = viscosity
-        self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(viscosity)
+            self.visc_err = viscosity_error
+        self._store(f"Viscosity {msd_type}/[Pa*s]", viscosity, viscosity_error)
 
     def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K)).
@@ -1051,6 +1070,7 @@ class PP_OCTP:
             self.mandatory_properties()
 
         thermal_conductivity = np.zeros(len(self.f_file))
+        thermal_conductivity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
@@ -1058,8 +1078,10 @@ class PP_OCTP:
             msd_all = np.array(data["MSD_all"])
             conversion_factor = 6.9477e4 / (self.temperature[i] ** 2)
 
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
+            diffusion_coefficient, slope_error, time_fit, fit = self.diff_calculator(
+                time, msd_all, min_displacement=min_displacement, return_error=True)
             thermal_conductivity[i] = diffusion_coefficient * conversion_factor
+            thermal_conductivity_error[i] = abs(slope_error * conversion_factor)
 
             if print_per_run:
                 print(f"Thermal conductivity for run {self.f_runs[i]}: {thermal_conductivity[i]:.6e} W/(m*K)")
@@ -1088,7 +1110,7 @@ class PP_OCTP:
             )
             self._show("thermal conductivity")
 
-        self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(thermal_conductivity)
+        self._store("Thermal conductivity/[W/(m*K)]", thermal_conductivity, thermal_conductivity_error)
 
     def self_diffusivity(
         self,
@@ -1116,11 +1138,14 @@ class PP_OCTP:
             self.mandatory_properties()
 
         yh_correction = np.zeros(len(self.f_file))
+        yh_error = np.zeros(len(self.f_file))
         if YH_correction:
             if not hasattr(self, "visc"):
                 self.viscosity()
             xi = 2.837297
             yh_correction = xi * co.k * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
+            # the correction is proportional to 1/viscosity
+            yh_error = np.abs(yh_correction * self.visc_err / self.visc)
 
         angstrom_to_meter = 1e-10
         femtosecond_to_second = 1e-15
@@ -1128,6 +1153,7 @@ class PP_OCTP:
         for j, group in enumerate(self.groups):
             particle_count = self.N_per_group[j]
             self_diffusivity = np.zeros(len(self.f_file))
+            fit_error = np.zeros(len(self.f_file))
 
             for i in range(len(self.f_file)):
                 data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
@@ -1135,8 +1161,10 @@ class PP_OCTP:
                 mean_squared_displacement = np.array(data[f"MSD__{group}"])/particle_count
 
                 conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
-                diffusion_coefficient, time_fit, fit = self.diff_calculator(time, mean_squared_displacement, min_displacement=min_displacement)
+                diffusion_coefficient, slope_error, time_fit, fit = self.diff_calculator(
+                    time, mean_squared_displacement, min_displacement=min_displacement, return_error=True)
                 self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
+                fit_error[i] = np.hypot(slope_error * conversion_factor, yh_error[i])
 
                 if print_per_run:
                     print(f"Self diffusivity for {group} in run {self.f_runs[i]}: {self_diffusivity[i]:.6e} m^2/s")
@@ -1172,7 +1200,7 @@ class PP_OCTP:
                 if YH_correction
                 else f"Self diffusivity {group}/[m^2/s]"
             )
-            self.results[label] = self.repacking_results(self_diffusivity)
+            self._store(label, self_diffusivity, fit_error)
 
     def onsager_coeff(
         self,
@@ -1204,6 +1232,7 @@ class PP_OCTP:
             for j_offset in range(len(self.groups) - i):
                 group2 = self.groups[i + j_offset]
                 onsager_coefficient = np.zeros(len(self.f_file))
+                onsager_error = np.zeros(len(self.f_file))
 
                 for k in range(len(self.f_file)):
                     data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
@@ -1221,8 +1250,10 @@ class PP_OCTP:
                         )
 
                     conversion_factor = angstrom_to_meter ** 2 / (femtosecond_to_second)
-                    diffusion_coefficient, time_fit, fit = self.diff_calculator(time, diffusivity_data, min_displacement=min_displacement)
+                    diffusion_coefficient, slope_error, time_fit, fit = self.diff_calculator(
+                        time, diffusivity_data, min_displacement=min_displacement, return_error=True)
                     onsager_coefficient[k] = diffusion_coefficient * conversion_factor
+                    onsager_error[k] = abs(slope_error * conversion_factor)
 
                     if print_per_run:
                         print(f"Onsager coefficient for {group1}-{group2} in run {self.f_runs[k]}: {onsager_coefficient[k]:.6e} m^2/s")
@@ -1253,7 +1284,7 @@ class PP_OCTP:
                     )
                     self._show(fig_name)
 
-                self.results[f"Onsager {group1}{group2}/[m^2/s]"] = self.repacking_results(onsager_coefficient)
+                self._store(f"Onsager {group1}{group2}/[m^2/s]", onsager_coefficient, onsager_error)
 
     # ── output ────────────────────────────────────────────────────────────────
 
@@ -1280,7 +1311,8 @@ class PP_OCTP:
         time: np.ndarray,
         mean_squared_displacement: np.ndarray,
         min_displacement: float = 0.0,
-    ) -> tuple[float, np.ndarray, np.ndarray]:
+        return_error: bool = False,
+    ) -> tuple:
         """Fit MSD data to extract a transport coefficient.
 
         Thin wrapper around the Rust implementation. Passes min_displacement to the
@@ -1305,19 +1337,26 @@ class PP_OCTP:
             the fit. If the filtered dataset is empty or fitting fails, and min_displacement > 0,
             a warning is issued and the function retries with min_displacement=0.0.
             Default is 0.0 (no filtering).
-            
+        return_error : bool
+            Also return the standard error of the fitted slope.  Default False.
+
         Returns
         -------
-        tuple[float, np.ndarray, np.ndarray]
+        ``(diffusion_coefficient, time_fit, fit)``, or
+        ``(diffusion_coefficient, slope_error, time_fit, fit)`` with ``return_error=True``.
             diffusion_coefficient : float
                 The fitted diffusion coefficient (slope of MSD vs time).
+            slope_error : float
+                The standard error of the least-squares slope (NaN if the fit failed).
+                Neighbouring MSD points are correlated, so it underestimates the
+                statistical error and is only a lower bound.
             time_fit : np.ndarray
                 The time values used in the final fit.
             fit : np.ndarray
                 The fitted MSD values corresponding to time_fit.
         """
         # Try with the given min_displacement
-        diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+        diffusion_coefficient, slope_error, time_fit, fit = _core.diff_calculator(
             time.tolist(), mean_squared_displacement.tolist(),
             self.margin, self.min_window, self.max_window, self.max_error,
             min_displacement,
@@ -1326,18 +1365,51 @@ class PP_OCTP:
         # If it failed (NaN) and min_displacement > 0, retry with 0.0
         if np.isnan(diffusion_coefficient) and min_displacement > 0:
             warnings.warn(f"Fitting failed with min_displacement={min_displacement}, retrying with min_displacement=0.0")
-            diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+            diffusion_coefficient, slope_error, time_fit, fit = _core.diff_calculator(
                 time.tolist(), mean_squared_displacement.tolist(),
                 self.margin, self.min_window, self.max_window, self.max_error,
                 0.0,
             )
-        
+
+        if return_error:
+            return diffusion_coefficient, slope_error, np.array(time_fit), np.array(fit)
         return diffusion_coefficient, np.array(time_fit), np.array(fit)
 
     def repacking_results(self, transport_property_array: np.ndarray) -> list:
         """Return [nanmean, nanstd, n_finite] for an array of transport properties."""
         mean, std, n = _core.repacking_results(transport_property_array.tolist())
         return [mean, std, n]
+
+    def _store(self, label: str, values: np.ndarray, errors: np.ndarray) -> None:
+        """Store a fitted result: per-run values and fit errors, and the results row.
+
+        The ``std`` row is the propagated fit error for a single successful run.  For more
+        runs it is the standard deviation between the runs, or with ``error_propagation``
+        the fit error propagated to the mean.
+        """
+        values = np.asarray(values, dtype=float)
+        errors = np.asarray(errors, dtype=float)
+        self.per_run[label] = (values, errors)
+        row = self.repacking_results(values)
+        ok = np.isfinite(values)
+        if row[2] == 1:
+            row[1] = float(errors[ok][0])
+        elif row[2] > 1 and self.error_propagation:
+            row[1] = float(np.sqrt(np.sum(errors[ok] ** 2)) / row[2])
+        self.results[label] = row
+
+    def per_run_results(self) -> pd.DataFrame:
+        """Per-run values and propagated fit errors of all fitted results.
+
+        One row per result and run, with columns ``result``, ``run``, ``value`` and
+        ``fit_error``.
+        """
+        rows = [
+            {"result": label, "run": run, "value": value, "fit_error": error}
+            for label, (values, errors) in self.per_run.items()
+            for run, value, error in zip(self.f_runs, values, errors)
+        ]
+        return pd.DataFrame(rows, columns=["result", "run", "value", "fit_error"])
 
     def electrical_conductivity(
         self,
@@ -1359,6 +1431,12 @@ class PP_OCTP:
             - "nernst-einstein": Nernst-Einstein formula (requires self-diffusivity results)
             - "nernst-einstein-YH": Nernst-Einstein with YH correction
             Default: "direct"
+
+        The results rows use the mean volume and temperature and propagate the ``std``
+        rows of the coefficients, volume and temperature (for a single run: the fit
+        errors of the coefficients).  :meth:`per_run_results` lists the conductivity of
+        each run, from its own volume and temperature, with the fit errors of the
+        coefficients combined in quadrature.
         """
         valid_methods = {"direct", "nernst-einstein", "nernst-einstein-YH"}
         if method not in valid_methods:
@@ -1377,6 +1455,11 @@ class PP_OCTP:
             self.results["Temperature/[K]"][1],  # type: ignore[arg-type]
         )
 
+        # per run: each run's own volume and temperature, fit errors taken as independent
+        prefactor_runs = co.e ** 2 / (co.k * self.temperature * self.volume)
+        conductivity_runs = np.zeros(len(self.f_runs))
+        variance_runs = np.zeros(len(self.f_runs))
+
         if method == "direct":
             # Onsager method
             total_particle_count = sum(self.N_per_group)
@@ -1390,25 +1473,31 @@ class PP_OCTP:
                     key = f"Onsager {name_i}{name_j}/[m^2/s]"
                     alt = f"Onsager {name_j}{name_i}/[m^2/s]"
                     if key in self.results.columns:
-                        row = self.results[key]
+                        found = key
                     elif alt in self.results.columns:
-                        row = self.results[alt]
+                        found = alt
                     else:
                         raise KeyError(f"Onsager coefficient not found: '{key}'")
+                    row = self.results[found]
 
                     onsager_coefficient = unc.ufloat(row[0], row[1])  # type: ignore[arg-type]
                     partial_conductivity = onsager_coefficient * charge_i * charge_j * prefactor  # type: ignore[operator]
                     label = f"sig {name_i}{name_j}/[S/m]"
                     self.results[label] = [partial_conductivity.n, partial_conductivity.s, len(self.f_runs)]
 
-                    if i == j:
-                        conductivity += partial_conductivity  # type: ignore[operator]
-                    else:
-                        conductivity += 2 * partial_conductivity  # type: ignore[operator]
+                    weight = 1.0 if i == j else 2.0
+                    conductivity += weight * partial_conductivity  # type: ignore[operator]
+
+                    onsager_runs, onsager_errors = self.per_run[found]
+                    factor = charge_i * charge_j * total_particle_count * prefactor_runs
+                    self.per_run[label] = (onsager_runs * factor, np.abs(onsager_errors * factor))
+                    conductivity_runs += weight * onsager_runs * factor
+                    variance_runs += (weight * onsager_errors * factor) ** 2
 
             self.results["E conduct Ons/[S/m]"] = [
                 conductivity.n, conductivity.s, len(self.f_runs)
             ]
+            self.per_run["E conduct Ons/[S/m]"] = (conductivity_runs, np.sqrt(variance_runs))
 
         elif method in ("nernst-einstein", "nernst-einstein-YH"):
             # Nernst-Einstein method
@@ -1424,9 +1513,16 @@ class PP_OCTP:
                 diffusion_coefficient = unc.ufloat(self.results[key][0], self.results[key][1])  # type: ignore[arg-type]
                 electrical_conductivity += diffusion_coefficient * particle_counts[i] * (ion_charges[i] * co.e) ** 2 / (co.k * temperature * volume)  # type: ignore[operator]
 
-            self.results[f"E conduct NE{correction_suffix}/[S/m]"] = [
+                diffusivity_runs, diffusivity_errors = self.per_run[key]
+                factor = particle_counts[i] * ion_charges[i] ** 2 * prefactor_runs
+                conductivity_runs += diffusivity_runs * factor
+                variance_runs += (diffusivity_errors * factor) ** 2
+
+            label = f"E conduct NE{correction_suffix}/[S/m]"
+            self.results[label] = [
                 electrical_conductivity.n, electrical_conductivity.s, len(self.f_runs)
             ]
+            self.per_run[label] = (conductivity_runs, np.sqrt(variance_runs))
 
 
 # ─── module-level helpers (mirror original API) ──────────────────────────────
