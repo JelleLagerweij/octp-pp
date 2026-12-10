@@ -8,9 +8,9 @@ name = "_octp_pp"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.29.2", features = ["extension-module"] }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
 ndarray = "0.17.2"
 quantity = "0.16"
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
