@@ -24,6 +24,29 @@ fn linreg(x: &[f64], y: &[f64]) -> (f64, f64) {
     (slope, intercept)
 }
 
+/// Standard error of the OLS slope of `y = slope * x + intercept`:
+/// `sqrt(sum(residual^2) / (n - 2) / sum((x - mean(x))^2))`.  NaN for fewer than 3 points.
+/// The residuals of neighbouring MSD points are correlated, so this is a lower bound of the
+/// statistical error of the slope.
+#[allow(clippy::cast_precision_loss)]
+fn slope_standard_error(x: &[f64], y: &[f64], slope: f64, intercept: f64) -> f64 {
+    let n = x.len();
+    if n < 3 || !slope.is_finite() {
+        return f64::NAN;
+    }
+    let mean_x = x.iter().sum::<f64>() / n as f64;
+    let sxx: f64 = x.iter().map(|xi| (xi - mean_x).powi(2)).sum();
+    if sxx == 0.0 {
+        return f64::NAN;
+    }
+    let ss_res: f64 = x
+        .iter()
+        .zip(y.iter())
+        .map(|(xi, yi)| (yi - slope * xi - intercept).powi(2))
+        .sum();
+    (ss_res / (n as f64 - 2.0) / sxx).sqrt()
+}
+
 /// Strip '#', replace tabs with spaces, and trim leading whitespace.
 fn clean_line(line: &str) -> String {
     line.replace('#', "").replace('\t', " ").trim_start().to_string()
@@ -385,12 +408,15 @@ fn repacking_results(d_array: Vec<f64>) -> (f64, f64, usize) {
 /// windows, picks the one whose slope is closest to 1, then performs a
 /// final linear regression on the raw (non-log) data to extract the slope D.
 ///
-/// Returns `(D, t_fit, fit)`.  On failure returns `(NaN, [t[0]], [msd[0]])`.
+/// Returns `(D, D_err, t_fit, fit)`, with `D_err` the standard error of the slope of the
+/// final linear fit.  On failure returns `(NaN, NaN, [t[0]], [msd[0]])`.
 ///
 /// This is a direct translation of the original `diff_calculator` method.
-/// The `min_displacement` parameter (in meters) is squared and used to filter out
-/// MSD values (using absolute value) below this threshold before fitting.
+/// The `min_displacement` parameter (in the native length unit of the MSD) is squared
+/// and used to filter out MSD values (using absolute value) below this threshold before
+/// fitting.  Points with `time < min_time` (native time unit) are removed as well.
 #[pyfunction]
+#[pyo3(signature = (time, msd_in, margin, min_window, max_window, max_error, min_displacement, min_time = 0.0))]
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -407,26 +433,28 @@ fn diff_calculator(
     max_window: usize,
     max_error: f64,
     min_displacement: f64,
-) -> (f64, Vec<f64>, Vec<f64>) {
+    min_time: f64,
+) -> (f64, f64, Vec<f64>, Vec<f64>) {
     let n = time.len();
     if n == 0 || msd_in.len() != n {
-        return (f64::NAN, Vec::new(), Vec::new());
+        return (f64::NAN, f64::NAN, Vec::new(), Vec::new());
     }
 
     // Square the min_displacement to get the threshold
     let min_displacement_squared = min_displacement.powi(2);
 
-    // Filter out MSD values below the threshold (using absolute value to handle negative MSDs)
+    // Filter out MSD values below the threshold (using absolute value to handle negative
+    // MSDs) and times before min_time
     let mut filtered_indices: Vec<usize> = Vec::new();
     for (idx, &msd_val) in msd_in.iter().enumerate() {
-        if msd_val.abs() >= min_displacement_squared {
+        if msd_val.abs() >= min_displacement_squared && time[idx] >= min_time {
             filtered_indices.push(idx);
         }
     }
 
     // If filtering removed all data points, return NaN
     if filtered_indices.is_empty() {
-        return (f64::NAN, Vec::new(), Vec::new());
+        return (f64::NAN, f64::NAN, Vec::new(), Vec::new());
     }
 
     // Create filtered time and msd vectors
@@ -479,10 +507,11 @@ fn diff_calculator(
             let time_fit = filtered_time[i..i + j].to_vec();
             let msd_fit = filtered_msd[i..i + j].to_vec();
             let (d, b) = linreg(&time_fit, &msd_fit);
+            let d_err = slope_standard_error(&time_fit, &msd_fit, d, b);
             let fit: Vec<f64> = time_fit.iter().map(|&time_i| d * time_i + b).collect();
-            (d, time_fit, fit)
+            (d, d_err, time_fit, fit)
         }
-        _ => (f64::NAN, vec![time[0]], vec![msd_in[0]]),
+        _ => (f64::NAN, f64::NAN, vec![time[0]], vec![msd_in[0]]),
     }
 }
 
@@ -1231,5 +1260,31 @@ mod tests {
         let data = vec![1.0, 5.0, 5.0, 5.0, 1.0];
         let result = local_maximum_finder(data, 0, 1);
         assert_eq!(result, 1);
+    }
+
+    #[test]
+    fn test_slope_standard_error_matches_textbook() {
+        // y = 2x + noise; OLS slope 1.9, SE from the residuals by hand
+        let x = vec![0.0, 1.0, 2.0, 3.0];
+        let y = vec![0.1, 1.9, 4.1, 5.8];
+        let (slope, intercept) = linreg(&x, &y);
+        let se = slope_standard_error(&x, &y, slope, intercept);
+        let res: f64 = x.iter().zip(y.iter()).map(|(a, b)| (b - slope * a - intercept).powi(2)).sum();
+        assert_abs_diff_eq!(se, (res / 2.0 / 5.0).sqrt(), epsilon = 1e-12);
+        assert_abs_diff_eq!(slope_standard_error(&x, &[0.0, 2.0, 4.0, 6.0], 2.0, 0.0), 0.0, epsilon = 1e-12);
+        assert!(slope_standard_error(&x[..2], &y[..2], slope, intercept).is_nan());
+    }
+
+    #[test]
+    fn test_diff_calculator_min_time_and_error() {
+        // MSD = 4 t for t >= 10, a much steeper non-diffusive part before
+        let time: Vec<f64> = (1..=60).map(f64::from).collect();
+        let msd: Vec<f64> = time.iter().map(|&t| if t < 10.0 { t * t * 0.4 } else { 4.0 * t }).collect();
+        let (d, d_err, t_fit, _) = diff_calculator(time.clone(), msd.clone(), 0.0, 5, 30, 0.05, 0.0, 10.0);
+        assert_abs_diff_eq!(d, 4.0, epsilon = 1e-9);
+        assert!(d_err.abs() < 1e-9);
+        assert!(t_fit[0] >= 10.0);
+        let (d, d_err, t_fit, fit) = diff_calculator(time, msd, 0.0, 5, 30, 0.05, 0.0, 1e9);
+        assert!(d.is_nan() && d_err.is_nan() && t_fit.is_empty() && fit.is_empty());
     }
 }

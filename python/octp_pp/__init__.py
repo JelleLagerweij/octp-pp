@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 
@@ -192,6 +193,64 @@ def read_octp2_header(path: str | Path) -> dict:
     return header
 
 
+def read_lammps_rdf(path: str | Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read LAMMPS ``compute rdf`` output written by ``fix ave/time ... mode vector``.
+
+    Returns ``(r, g, cn)`` with ``g`` and ``cn`` of shape (bins, pairs), in the compute
+    order.  The file has one block per output step; with ``ave running`` (stated in its
+    first line) the last block is the average over the run, otherwise the blocks are
+    averaged.
+    """
+    blocks: list[list[list[float]]] = []
+    with open(path, encoding="utf-8") as fh:
+        first = fh.readline()
+        for line in fh:
+            parts = line.split()
+            if not parts or parts[0].startswith("#"):
+                continue
+            if len(parts) == 2:          # block header: TimeStep Number-of-rows
+                blocks.append([])
+            elif blocks:
+                blocks[-1].append([float(p) for p in parts])
+    blocks = [b for b in blocks if b]
+    if not blocks:
+        raise ValueError(f"{path}: no RDF data")
+    nrows = len(blocks[0])
+    blocks = [b for b in blocks if len(b) == nrows]   # drop an unfinished last block
+    data = np.array(blocks[-1]) if "ave one" not in first else np.mean(blocks, axis=0)
+    if (data.shape[1] - 2) % 2:
+        raise ValueError(f"{path}: expected the columns Row r (g cn)*pairs of compute rdf")
+    return data[:, 1], data[:, 2::2], data[:, 3::2]
+
+
+def read_gmx_rdf(path: str | Path) -> tuple[str | None, np.ndarray, dict[str, np.ndarray]]:
+    """Read ``gmx rdf`` output (.xvg): ``(reference, r in nm, {selection: g(r)})``.
+
+    The reference is the ``@ subtitle "reference ..."`` text, the selections the
+    ``@ sN legend`` texts (e.g. ``name OW``).
+    """
+    ref, legends, rows = None, {}, []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("@"):
+                m = re.match(r'@\s*subtitle\s+"(?:reference\s+)?(.*)"', s)
+                if m:
+                    ref = m.group(1).strip()
+                m = re.match(r'@\s*s(\d+)\s+legend\s+"(.*)"', s)
+                if m:
+                    legends[int(m.group(1))] = m.group(2).strip()
+                continue
+            rows.append([float(p) for p in s.split()])
+    data = np.array(rows)
+    if data.ndim != 2 or data.shape[1] < 2:
+        raise ValueError(f"{path}: no RDF data")
+    return ref, data[:, 0], {legends.get(j, f"col{j + 1}"): data[:, j + 1]
+                             for j in range(data.shape[1] - 1)}
+
+
 # ─── main class ──────────────────────────────────────────────────────────────
 
 class PP_OCTP:
@@ -228,6 +287,26 @@ class PP_OCTP:
         same Plotly figures — replicating the matplotlib global-figure
         behaviour of the original class.  If omitted a fresh dict is created
         for this instance.
+    error_propagation:
+        Uncertainty in the ``std`` row of fitted results with two or more successful runs.
+        ``False`` (default): the standard deviation between the runs.  ``True``: the fit
+        error propagated to the mean, ``sqrt(sum(err_i**2)) / n``.  With a single run the
+        ``std`` row always holds the propagated fit error of that run.  The fit error is
+        the standard error of the slope of the MSD fit, propagated per run through the
+        unit conversions, the Yeh-Hummer correction (including the error of the
+        viscosity) and the conductivity sums.  Neighbouring MSD points are correlated, so
+        the fit error is a lower bound; use it for several runs only once it is confirmed
+        to agree with the scatter between runs.  The per-run values and fit errors are
+        available from :meth:`per_run_results`.
+
+    Fitting order
+    -------------
+    :meth:`self_diffusivity` must be called before any other MSD fit.  It sets the
+    characteristic time ``t_char`` of the system: the time after which the MSD of every
+    group stays above the squared characteristic length (the coordination-shell radius).
+    Shorter times are not diffusive and are removed from every fit (viscosity, Onsager
+    coefficients, conductivities, ...).  With ``YH_correction=True`` it fits the viscosity
+    after setting ``t_char`` and before correcting the self-diffusivities.
     """
 
     def __init__(
@@ -240,6 +319,7 @@ class PP_OCTP:
         figures: dict | None = None,
         units: str | None = None,
         output_units: str = "si",
+        error_propagation: bool = False,
     ) -> None:
         self.f_folder = Path(folder)
         self.f_runs = list(f_runs)
@@ -265,6 +345,11 @@ class PP_OCTP:
         self.results["Legend"] = ["Mean", "std", "# success"]
 
         self.mandatory_ran = False
+        self.error_propagation = bool(error_propagation)
+        # per-run values and propagated fit errors of every fitted result, by result key
+        self.per_run: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # characteristic time per run (s, or tau for lj units), set by self_diffusivity()
+        self.t_char: np.ndarray | None = None
 
         # Shared or private figure registry.  Pass the same dict to multiple
         # instances to accumulate traces across materials (mirrors matplotlib's
@@ -286,7 +371,7 @@ class PP_OCTP:
         thermal_conductivity: str | Path | None = "thermconductivity.dat",
         soret: str | Path | None = "soret.dat",
         electrical_conductivity: str | Path | None = "electricalconductivity.dat",
-        rdf: str | Path | None = "rdf.dat",
+        rdf: str | Path | list | None = None,
         bond_angle: str | Path | None = "bond_angle.dat",
         log: str | Path | None = "log.lammps",
     ) -> None:
@@ -295,6 +380,8 @@ class PP_OCTP:
         The thermo files (``thermo_prop_npt/nvt/nve``) default to ``<ensemble>_prod.dat``
         (LAMMPS ``fix ave/time`` output) or, for GROMACS output, ``<ensemble>_prod.xvg``
         (``gmx energy`` output); ``.xvg`` files are recognised by their extension.
+        ``rdf`` (a name, glob pattern or list of them) defaults to ``rdf_lammps.dat``
+        (LAMMPS) or ``rdf_gmx_*.xvg`` (GROMACS), see :meth:`coord_number`.
         """
         self.f_V = Path(volume if volume is not None else "volume.dat")
         self.f_density = Path(density if density is not None else "density.dat")
@@ -308,7 +395,8 @@ class PP_OCTP:
         self.f_soret = Path(soret if soret is not None else "soret.dat")
         self.f_econd = Path(electrical_conductivity if electrical_conductivity is not None
                             else "electricalconductivity.dat")
-        self.f_rdf = Path(rdf if rdf is not None else "rdf.dat")
+        self.f_rdf = (None if rdf is None else [Path(rdf)] if isinstance(rdf, (str, Path))
+                      else [Path(x) for x in rdf])
         self.f_bond_angle = Path(bond_angle if bond_angle is not None else "bond_angle.dat")
         self.f_log = Path(log if log is not None else "log.lammps")
 
@@ -350,6 +438,8 @@ class PP_OCTP:
         print(len(successful_runs), "statistically successful runs for", self.f_folder)
         self.f_runs = successful_runs
         self.f_file = [self.f_folder / run for run in self.f_runs]
+        self.t_char = None  # per-run quantities belong to the old run list
+        self.per_run = {}
 
     # ── mandatory properties ──────────────────────────────────────────────────
 
@@ -893,292 +983,229 @@ class PP_OCTP:
 
     # ── structural properties ─────────────────────────────────────────────────
 
+    def _rdf_paths(self, k: int) -> list[Path]:
+        """RDF files of run *k*: the names or glob patterns of :meth:`filenames` (``rdf``),
+        else ``rdf_gmx_*.xvg`` (``gmx rdf``) for GROMACS and ``rdf_lammps.dat`` (LAMMPS
+        ``compute rdf`` with ``fix ave/time ... mode vector``) otherwise."""
+        specs = self.f_rdf or [Path("rdf_gmx_*.xvg" if self.units_name == "gromacs"
+                                    else "rdf_lammps.dat")]
+        paths = sorted({p for s in specs for p in self.f_file[k].glob(str(s))})
+        if not paths:
+            raise FileNotFoundError(
+                f"No RDF file {[str(s) for s in specs]} in {self.f_file[k]}. Set the names "
+                "with filenames(rdf=...).")
+        return paths
+
+    def _rdf_group(self, name: str, atoms: dict | None) -> str:
+        """Group of a ``gmx rdf`` selection (``name OW`` or ``OW``) via *atoms*."""
+        bare = name.split()[-1] if name.startswith("name ") else name
+        for key in (name, bare):
+            if atoms and key in atoms:
+                return atoms[key]
+        if bare in self.groups:
+            return bare
+        raise ValueError(
+            f"gmx rdf selection '{name}' is not a group {self.groups}. Map it with "
+            f"atoms={{'{bare}': <group>}} (the selected atom must occur once per molecule).")
+
+    def _read_rdfs(self, k: int, pairs: list[str] | None, atoms: dict | None) -> dict:
+        """``{pair: (r, g(r), coordination number)}`` of run *k*, r in the file's length unit.
+
+        A pair ``A-B`` is the distribution of B around A, its coordination number the mean
+        number of B within r of an A.  LAMMPS gives the coordination number itself; for
+        ``gmx rdf`` it is 4 pi rho_B int g r^2 dr with rho_B = N_B / V (N_B molecules of
+        group B, so the selected atom must occur once per molecule).
+        """
+        out = {}
+        for path in self._rdf_paths(k):
+            if path.suffix == ".xvg":
+                ref, r, columns = read_gmx_rdf(path)
+                if ref is None:
+                    raise ValueError(f"{path}: no '@ subtitle \"reference ...\"' line")
+                a = self._rdf_group(ref, atoms)
+                volume = self.volume[k] / self.units["volume_m3"]
+                for sel, g in columns.items():
+                    b = self._rdf_group(sel, atoms)
+                    rho = self.N_per_group[self.groups.index(b)] / volume
+                    cn = 4.0 * np.pi * rho * inter.cumulative_trapezoid(r ** 2 * g, x=r, initial=0.0)
+                    out[f"{a}-{b}"] = (r, g, cn)
+            else:
+                r, gs, cns = read_lammps_rdf(path)
+                if pairs is None or len(pairs) != gs.shape[1]:
+                    raise ValueError(
+                        f"{path} holds {gs.shape[1]} RDF pairs without names: pass "
+                        f"pairs=['A-B', ...] in the order of the compute rdf command "
+                        f"(got {pairs}).")
+                for label, g, cn in zip(pairs, gs.T, cns.T):
+                    out[label] = (r, g, cn)
+        return out
+
+    @staticmethod
+    def _first_shell(r: np.ndarray, g: np.ndarray, cn: np.ndarray, neighbor_count: int,
+                     peak_min: float) -> tuple[float, float, float, float]:
+        """First peak (r, g) and first minimum (r, coordination number) of one RDF.
+
+        The first peak is the first local maximum once g(r) exceeds *peak_min*, the
+        minimum the lowest g(r) between it and the next local maximum.  NaN if not found.
+        """
+        nan = (np.nan,) * 4
+        above = np.flatnonzero(g > peak_min)
+        if above.size == 0:
+            return nan
+        gl = g.tolist()
+        # local_maximum_finder skips neighbor_count points after its start
+        peak = _core.local_maximum_finder(gl, max(int(above[0]) - neighbor_count, 0),
+                                          neighbor_count)
+        if g[peak] <= peak_min:
+            return nan
+        nxt = _core.local_maximum_finder(gl, peak, neighbor_count)
+        if nxt <= peak + neighbor_count or nxt >= len(g) - neighbor_count:
+            return nan  # fallback of local_maximum_finder: no (second) maximum
+        imin = peak + int(np.argmin(g[peak:nxt]))
+        return float(r[peak]), float(g[peak]), float(r[imin]), float(cn[imin])
+
     def coord_number(
         self,
-        solvent: str = "wat",
+        pairs: list[str] | None = None,
+        atoms: dict | None = None,
         plotting: bool = False,
         neighbor_count: int = 3,
         interpolate_spline: int | None = None,
         min_value: float = 1e-6,
+        peak_min: float = 1.0,
         print_per_run: bool = False,
     ) -> None:
-        """Compute the coordination number for each group around *solvent*.
-        
-        Also creates and stores a DataFrame with RDF and coordination data for all pairs.
-        The DataFrame is stored as self.rdf_df with columns:
-        - r: Radius in Angstroms
-        - g(r)_m {pair}: Mean RDF for each pair
-        - g(r)_e {pair}: Std RDF for each pair
-        - coor_m {pair}: Mean coordination number for solvent pairs
-        - coor_e {pair}: Std coordination number for solvent pairs
-        
-        Note: Interpolation is used even on the same number of points for addressing
-        small differences in total box dimensions.
-        
+        """RDFs, first-shell radius and coordination numbers from the RDF output of the
+        MD engine (OCTP 2 has no RDF of its own).
+
+        Reads per run (file names: :meth:`filenames`, ``rdf``)
+
+        * LAMMPS: ``rdf_lammps.dat``, written by ``compute rdf`` and ``fix ave/time ...
+          c_rdf[*] mode vector``. Its columns hold no pair names: pass *pairs* in the order
+          of the ``compute rdf`` command, e.g. ``compute rdf all rdf 200 1 1 3 1`` with
+          ``pairs=["wat-wat", "na-wat"]``. With ``ave running`` the last block (the average
+          over the run) is used, otherwise the mean of all blocks. The coordination number
+          is the one of LAMMPS.
+        * GROMACS: ``rdf_gmx_*.xvg``, written by ``gmx rdf -ref ... -sel ...``. The pair is
+          named from the reference (``@ subtitle``) and the selections (legends). Map atom
+          names to groups with *atoms*, e.g. ``{"OW": "SOL"}``; a name equal to a group
+          needs no entry. The coordination number is 4 pi rho_B int g(r) r^2 dr, with
+          rho_B = N_B / V (so the selected atom must occur once per molecule of B).
+
+        A pair ``A-B`` is the distribution of B around A, and its coordination number the
+        mean number of B within the first shell of an A. Stores per pair, as mean and std
+        over the runs:
+
+        * ``RDF peak location A-B/[m]`` and ``RDF peak height A-B``: the first maximum;
+        * ``Coord Number location A-B/[m]``: the first minimum after it, the radius of the
+          first coordination shell (the characteristic length of :meth:`self_diffusivity`);
+        * ``Coord Number value A-B``: the coordination number at that radius.
+
+        A pair without a first peak above *peak_min* and a minimum after it gives NaN.
+        Check the RDFs of dilute pairs (ion-ion) by eye: few pairs give noisy RDFs.
+        ``self.rdf_df`` holds the radius ``r`` (file units) and, per pair, the mean and std
+        of g(r) (``g(r)_m_A-B``, ``g(r)_e_A-B``) and of the coordination number
+        (``coor_m_A-B``, ``coor_e_A-B``) on the grid of the first run.
+
         Parameters
         ----------
-        solvent : str
-            Solvent group name. Default is "wat".
+        pairs : list of str
+            LAMMPS only: names ``"A-B"`` of the RDF pairs in compute order.
+        atoms : dict
+            GROMACS only: ``{atom name or selection: group}``.
         plotting : bool
-            Whether to create plots. Default is False.
+            Plot g(r) and the coordination number per pair.
         neighbor_count : int
-            Number of neighbors to consider for local maximum finding. A point is
-            only considered a local maximum if all neighbor_count points next to it
-            are decreasing in both directions. Check and scale appropriately with 
-            interpolation spline. Default is 3.
+            A local maximum is higher than this many points on both sides. Scale it with
+            *interpolate_spline*. Default 3.
         interpolate_spline : int or None
-            Number of subdivisions per original interval for Akima1DInterpolator.
-            If None, 0, or 1: no interpolation is applied.
-            If > 1: interpolate onto a denser grid with that many subdivisions.
-            Default is None.
+            Subdivisions per bin for an Akima interpolation of g(r) before the search
+            (None, 0 or 1: none).
         min_value : float
-            Minimum value threshold for interpolation handling. Default is 1e-6.
+            Onset of g(r) for the interpolation (linear below it). Default 1e-6.
+        peak_min : float
+            The first peak must rise above this g(r), so that noise before the first
+            shell is not taken for it. Default 1.
         print_per_run : bool
-            Whether to print the coordination number for each run. Default is False.
+            Print the first-shell radius and coordination number of every run.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        if solvent not in self.groups:
-            raise ValueError(f"Solvent '{solvent}' not in groups: {self.groups}")
+        runs = [self._read_rdfs(k, pairs, atoms) for k in range(len(self.f_file))]
+        labels = list(runs[0])
+        for k, run in enumerate(runs[1:], start=1):
+            if list(run) != labels:
+                raise ValueError(f"Run {self.f_runs[k]} has RDF pairs {list(run)}, run "
+                                 f"{self.f_runs[0]} has {labels}")
 
-        # Collect all unique pairs from RDF data and verify radius consistency
-        all_pairs = set()
-        all_radii = []
-        
-        for k in range(len(self.f_file)):
-            data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
-            radius = np.array(data["Radius"])
-            all_radii.append(radius)
-            
-            # Find all rdf columns
-            for key in data:
-                if key.startswith("rdf__"):
-                    parts = key.split("__")
-                    if len(parts) == 2 and parts[0] == "rdf":
-                        pair_parts = parts[1].split("_")
-                        if len(pair_parts) == 2:
-                            pair = f"{pair_parts[0]}-{pair_parts[1]}"
-                            all_pairs.add(pair)
-        
-        # Use first run's radius as reference
-        radius_common = all_radii[0]
-        
-        # Interpolate radius grid if requested
-        if interpolate_spline is not None and interpolate_spline > 1 and len(radius_common) > 1:
-            n_new = (len(radius_common) - 1) * interpolate_spline + 1
-            radius_common = np.linspace(radius_common[0], radius_common[-1], n_new)
-        
-        # Initialize data storage for all pairs
-        rdf_values_dict = {}
-        coord_values_dict = {}
-        
-        for pair in all_pairs:
-            rdf_values_dict[pair] = []
-            coord_values_dict[pair] = []
+        r_common = runs[0][labels[0]][0]
+        if interpolate_spline is not None and interpolate_spline > 1 and len(r_common) > 1:
+            r_common = np.linspace(r_common[0], r_common[-1],
+                                   (len(r_common) - 1) * interpolate_spline + 1)
+        to_m = self.units["length_m"]
+        df = pd.DataFrame({"r": r_common})
 
-
-        for i, group in enumerate(self.groups):
-            figure_name = f"RDF {group}-{solvent}"
-
-            coordination_position = np.zeros(len(self.f_file))
-            coordination_value = np.zeros(len(self.f_file))
-
-            if (self.plotting or plotting) and figure_name not in self.figures:
-                self.figures[figure_name] = make_subplots(
-                    specs=[[{"secondary_y": True}]]
-                )
-                self.figures[figure_name].update_layout(
-                    title=figure_name,
-                    xaxis_title=f"Radius ({self.units['length_label']})",
-                )
-                self.figures[figure_name].update_yaxes(
-                    title_text="g(r)", secondary_y=False
-                )
-                self.figures[figure_name].update_yaxes(
-                    title_text="Coordination Number", secondary_y=True
-                )
-
-            for k in range(len(self.f_file)):
-                data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
-                radius = np.array(data["Radius"])
-
-                key = f"rdf__{group}_{solvent}"
-                alt = f"rdf__{solvent}_{group}"
-                if key in data:
-                    radial_distribution = np.array(data[key])
-                elif alt in data:
-                    radial_distribution = np.array(data[alt])
-                else:
-                    raise KeyError(f"RDF column not found for {group}-{solvent}")
-
-                # Interpolate RDF onto denser grid if requested
-                if interpolate_spline is not None and interpolate_spline > 1 and len(radius) > 1:
-                    # Create new dense radius grid
-                    n_new = (len(radius) - 1) * interpolate_spline + 1
-                    radius_new = np.linspace(radius[0], radius[-1], n_new)
-                    
-                    # Use Akima1DInterpolator for smooth interpolation
-                    akima = Akima1DInterpolator(radius, radial_distribution)
-                    radial_distribution_new = akima(radius_new)
-                    
-                    # Handle edge case: force values below first positive point to zero
-                    positive_idx = np.flatnonzero(radial_distribution > min_value)
-                    if positive_idx.size > 0:
-                        first_positive_x = radius[positive_idx[0]]
-                        # Linear interpolation for points before first positive
-                        below_mask = radius_new < first_positive_x
-                        if np.any(below_mask):
-                            y_lin = np.interp(radius_new[below_mask], radius, radial_distribution)
-                            radial_distribution_new[below_mask] = y_lin
-                    
-                    # Use interpolated data for further analysis
-                    radius = radius_new
-                    radial_distribution = radial_distribution_new
-
-                number_density = self.N_per_group[self.groups.index(solvent)] / (
-                    self.volume[k] / self.units["volume_m3"])
-
-                coordination_run = 4.0 * np.pi * number_density * inter.cumulative_simpson(
-                    radius ** 2 * radial_distribution, x=radius
-                )
-
-                radius_min_search = int(np.argmin(np.abs(radius - 0.8)))
-                start = _core.local_maximum_finder(radial_distribution.tolist(), radius_min_search, neighbor_count)
-                stop = _core.local_maximum_finder(radial_distribution.tolist(), start, neighbor_count)
-
-                imin = start + int(np.argmin(radial_distribution[start:stop]))
-                coordination_position[k] = radius[imin]
-                coordination_value[k] = coordination_run[imin]
-
+        for pair in labels:
+            shells = np.full((len(runs), 4), np.nan)
+            g_runs, cn_runs = [], []
+            for k, run in enumerate(runs):
+                r, g, cn = run[pair]
+                if interpolate_spline is not None and interpolate_spline > 1 and len(r) > 1:
+                    g_new = Akima1DInterpolator(r, g)(r_common)
+                    # no Akima overshoot below the onset of g(r)
+                    onset = np.flatnonzero(g > min_value)
+                    if onset.size:
+                        below = r_common < r[onset[0]]
+                        g_new[below] = np.interp(r_common[below], r, g)
+                    g, cn, r = g_new, np.interp(r_common, r, cn), r_common
+                shells[k] = self._first_shell(r, g, cn, neighbor_count, peak_min)
+                g_runs.append(np.interp(r_common, r, g, left=0.0, right=np.nan))
+                cn_runs.append(np.interp(r_common, r, cn, left=0.0, right=np.nan))
                 if print_per_run:
-                    print(f"Coordination number {group}-{solvent} in run {self.f_runs[k]}: position={coordination_position[k]:.6e}, value={coordination_value[k]:.6e}")
+                    print(f"First shell {pair} in run {self.f_runs[k]}: "
+                          f"r_min={shells[k, 2]:.6e}, coordination number={shells[k, 3]:.6e}")
 
-                if self.plotting or plotting:
-                    fig = self.figures[figure_name]
-                    fig.add_trace(
-                        go.Scatter(x=radius, y=radial_distribution, name=self.f_runs[k],
-                                   line={"color": _color(k)}),
-                        secondary_y=False,
-                    )
-                    fig.add_trace(
-                        go.Scatter(x=radius, y=coordination_run, name=self.f_runs[k],
-                                   showlegend=False, line={"color": _color(k)}),
-                        secondary_y=True,
-                    )
+            self.results[f"RDF peak location {pair}/[m]"] = self.repacking_results(shells[:, 0] * to_m)
+            self.results[f"RDF peak height {pair}"] = self.repacking_results(shells[:, 1])
+            self.results[f"Coord Number location {pair}/[m]"] = self.repacking_results(shells[:, 2] * to_m)
+            self.results[f"Coord Number value {pair}"] = self.repacking_results(shells[:, 3])
 
-            position_rep = self.repacking_results(coordination_position)
-            value_rep = self.repacking_results(coordination_value)
-            self.results[f"Coord Number location {group}-{solvent} in m"] = [
-                position_rep[0] * self.units["length_m"], position_rep[1] * self.units["length_m"],
-                len(self.f_file)
-            ]
-            self.results[f"Coord Number value {group}-{solvent}"] = value_rep
+            df[f"g(r)_m_{pair}"] = np.mean(g_runs, axis=0)
+            df[f"g(r)_e_{pair}"] = np.std(g_runs, axis=0)
+            df[f"coor_m_{pair}"] = np.mean(cn_runs, axis=0)
+            df[f"coor_e_{pair}"] = np.std(cn_runs, axis=0)
 
             if self.plotting or plotting:
-                fig = self.figures[figure_name]
-                fig.add_trace(
-                    go.Scatter(
-                        x=[position_rep[0]], y=[value_rep[0]],
-                        error_x={"value": position_rep[1], "visible": True},
-                        error_y={"value": value_rep[1], "visible": True},
-                        mode="markers",
-                        marker={"color": "red", "size": 10},
-                        name="Mean ± std",
-                    ),
-                    secondary_y=True,
-                )
-                fig.update_xaxes(range=[2, 8])
-                fig.update_yaxes(range=[0, None], secondary_y=False)
-                fig.update_yaxes(range=[0, round(2.5*value_rep[0])], secondary_y=True)
-                self._show(figure_name)
-
-        # After processing all groups, collect data for all pairs
-        # We need to re-read the data to collect all pairs
-        for k in range(len(self.f_file)):
-            data = _core.parse_octp_file(str(self.f_file[k] / self.f_rdf))
-            radius_orig = np.array(data["Radius"])
-            
-            for pair in all_pairs:
-                group1, group2 = pair.split("-")
-                
-                # Try both orderings
-                key = f"rdf__{group1}_{group2}"
-                alt = f"rdf__{group2}_{group1}"
-                
-                if key in data:
-                    radial_distribution_orig = np.array(data[key])
-                elif alt in data:
-                    radial_distribution_orig = np.array(data[alt])
-                else:
-                    radial_distribution_orig = np.zeros_like(radius_orig)
-                
-                # Always interpolate to common radius grid for consistency
-                if len(radius_common) != len(radius_orig) or interpolate_spline is not None:
-                    if interpolate_spline is not None and interpolate_spline > 1 and len(radius_orig) > 1:
-                        akima = Akima1DInterpolator(radius_orig, radial_distribution_orig)
-                        radial_distribution = akima(radius_common)
-                        
-                        positive_idx = np.flatnonzero(radial_distribution_orig > min_value)
-                        if positive_idx.size > 0:
-                            first_positive_x = radius_orig[positive_idx[0]]
-                            below_mask = radius_common < first_positive_x
-                            if np.any(below_mask):
-                                y_lin = np.interp(radius_common[below_mask], radius_orig, radial_distribution_orig)
-                                radial_distribution[below_mask] = y_lin
-                    else:
-                        radial_distribution = np.interp(radius_common, radius_orig, radial_distribution_orig, left=0.0, right=0.0)
-                else:
-                    # Same length but potentially different radius values - still interpolate
-                    radial_distribution = np.interp(radius_common, radius_orig, radial_distribution_orig, left=0.0, right=0.0)
-                
-                rdf_values_dict[pair].append(radial_distribution)
-                
-                # Calculate coordination number for solvent pairs
-                if solvent in [group1, group2]:
-                    solvent_group = group1 if group1 == solvent else group2
-                    number_density = self.N_per_group[self.groups.index(solvent_group)] / (
-                        self.volume[k] / self.units["volume_m3"])
-                    
-                    coord_run = 4.0 * np.pi * number_density * inter.cumulative_trapezoid(
-                        radius_common ** 2 * radial_distribution, x=radius_common, initial=0.0
-                    )
-                    coord_values_dict[pair].append(coord_run)
-                else:
-                    coord_values_dict[pair].append(np.zeros_like(radius_common))
-        
-        # Build RDF DataFrame with all pairs
-        # Calculate mean and std for RDF
-        rdf_mean_dict = {}
-        rdf_std_dict = {}
-        for pair in all_pairs:
-            rdf_values = np.array(rdf_values_dict[pair])
-            rdf_mean_dict[pair] = np.mean(rdf_values, axis=0)
-            rdf_std_dict[pair] = np.std(rdf_values, axis=0)
-        
-        # Calculate mean and std for coordination numbers
-        coord_mean_dict = {}
-        coord_std_dict = {}
-        for pair in all_pairs:
-            coord_values = np.array(coord_values_dict[pair])
-            coord_mean_dict[pair] = np.mean(coord_values, axis=0)
-            coord_std_dict[pair] = np.std(coord_values, axis=0)
-        
-        # Build the DataFrame
-        df = pd.DataFrame()
-        df["r"] = radius_common
-        
-        for pair in sorted(all_pairs):
-            df[f"g(r)_m_{pair}"] = rdf_mean_dict[pair]
-            df[f"g(r)_e_{pair}"] = rdf_std_dict[pair]
-        
-        for pair in sorted(all_pairs):
-            if solvent in pair:
-                df[f"coor_m_{pair}"] = coord_mean_dict[pair]
-                df[f"coor_e_{pair}"] = coord_std_dict[pair]
-        
-        # Store the DataFrame
+                self._plot_rdf(pair, runs, shells)
         self.rdf_df = df
+
+    def _plot_rdf(self, pair: str, runs: list[dict], shells: np.ndarray) -> None:
+        name = f"RDF {pair}"
+        if name not in self.figures:
+            self.figures[name] = make_subplots(specs=[[{"secondary_y": True}]])
+            self.figures[name].update_layout(
+                title=name, xaxis_title=f"Radius ({self.units['length_label']})")
+            self.figures[name].update_yaxes(title_text="g(r)", secondary_y=False)
+            self.figures[name].update_yaxes(title_text="Coordination number", secondary_y=True)
+        fig = self.figures[name]
+        for k, run in enumerate(runs):
+            r, g, cn = run[pair]
+            fig.add_trace(go.Scatter(x=r, y=g, name=self.f_runs[k],
+                                     line={"color": _color(k)}), secondary_y=False)
+            fig.add_trace(go.Scatter(x=r, y=cn, name=self.f_runs[k], showlegend=False,
+                                     line={"color": _color(k), "dash": "dot"}),
+                          secondary_y=True)
+        loc, val = self.repacking_results(shells[:, 2]), self.repacking_results(shells[:, 3])
+        if np.isfinite(loc[0]):
+            fig.add_trace(go.Scatter(
+                x=[loc[0]], y=[val[0]], mode="markers", name="First shell (mean ± std)",
+                error_x={"value": loc[1], "visible": True},
+                error_y={"value": val[1], "visible": True},
+                marker={"color": "red", "size": 10}), secondary_y=True)
+            fig.update_yaxes(range=[0, max(1.0, 2.5 * val[0])], secondary_y=True)
+        fig.update_yaxes(range=[0, None], secondary_y=False)
+        self._show(name)
 
 
     def bond_angles(
@@ -1257,7 +1284,8 @@ class PP_OCTP:
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
-            
+        self._require_t_char()
+
         valid_msd_types = {"xx", "yy", "zz", "xy", "xz", "yz", "off", "all", "all2", "bulkvisc"}
         if msd_type not in valid_msd_types:
             raise ValueError(
@@ -1268,6 +1296,7 @@ class PP_OCTP:
         
 
         viscosity = np.zeros(len(self.f_file))
+        viscosity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_visc))
@@ -1283,8 +1312,11 @@ class PP_OCTP:
                 msd_key = f"MSD_{msd_type}"
             
             msd_data = np.array(data[msd_key])
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_data, min_displacement=min_displacement)
-            viscosity[i] = diffusion_coefficient * conversion_factor
+            slope, slope_error, time_fit, fit = self.diff_calculator(
+                time, msd_data, min_displacement=min_displacement,
+                min_time=self._min_time(i, file_units), return_error=True)
+            viscosity[i] = slope * conversion_factor
+            viscosity_error[i] = abs(slope_error * conversion_factor)
 
             if print_per_run:
                 print(f"Viscosity ({msd_type}) for run {self.f_runs[i]}: {viscosity[i]:.6e} Pa*s")
@@ -1314,7 +1346,8 @@ class PP_OCTP:
             self._show(f"viscosity {msd_type}")
         if msd_type == "all":
             self.visc = viscosity
-        self.results[f"Viscosity {msd_type}/[Pa*s]"] = self.repacking_results(viscosity)
+            self.visc_err = viscosity_error
+        self._store(f"Viscosity {msd_type}/[Pa*s]", viscosity, viscosity_error)
 
     def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K)).
@@ -1334,7 +1367,9 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        self._require_t_char()
         thermal_conductivity = np.zeros(len(self.f_file))
+        thermal_conductivity_error = np.zeros(len(self.f_file))
 
         for i in range(len(self.f_file)):
             data = _core.parse_octp_file(str(self.f_file[i] / self.f_conT))
@@ -1343,8 +1378,11 @@ class PP_OCTP:
             file_units = self._file_units(read_octp2_header(self.f_file[i] / self.f_conT))
             conversion_factor = file_units["thermal_conductivity"] / (self.temperature[i] ** 2)
 
-            diffusion_coefficient, time_fit, fit = self.diff_calculator(time, msd_all, min_displacement=min_displacement)
-            thermal_conductivity[i] = diffusion_coefficient * conversion_factor
+            slope, slope_error, time_fit, fit = self.diff_calculator(
+                time, msd_all, min_displacement=min_displacement,
+                min_time=self._min_time(i, file_units), return_error=True)
+            thermal_conductivity[i] = slope * conversion_factor
+            thermal_conductivity_error[i] = abs(slope_error * conversion_factor)
 
             if print_per_run:
                 print(f"Thermal conductivity for run {self.f_runs[i]}: {thermal_conductivity[i]:.6e} W/(m*K)")
@@ -1373,7 +1411,7 @@ class PP_OCTP:
             )
             self._show("thermal conductivity")
 
-        self.results["Thermal conductivity/[W/(m*K)]"] = self.repacking_results(thermal_conductivity)
+        self._store("Thermal conductivity/[W/(m*K)]", thermal_conductivity, thermal_conductivity_error)
 
     def soret(
         self,
@@ -1386,21 +1424,25 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        self._require_t_char()
         prefix = "MSDconvect__" if convective else "MSD__"
         for group in self.groups:
             l_iq = np.zeros(len(self.f_file))
+            l_iq_error = np.zeros(len(self.f_file))
             for i in range(len(self.f_file)):
                 path = self.f_file[i] / self.f_soret
                 file_units = self._file_units(read_octp2_header(path))
                 data = _core.parse_octp_file(str(path))
                 time = np.array(data["Time"])
                 msd_iq = np.array(data[f"{prefix}{group}_q"])
-                slope, time_fit, fit = self.diff_calculator(
-                    time, msd_iq, min_displacement=min_displacement
+                slope, slope_error, time_fit, fit = self.diff_calculator(
+                    time, msd_iq, min_displacement=min_displacement,
+                    min_time=self._min_time(i, file_units), return_error=True,
                 )
                 factor = (1.0 if file_units["reduced"]
                           else 1.0 / (file_units["length_m"] * file_units["time_s"]))
                 l_iq[i] = slope * factor
+                l_iq_error[i] = abs(slope_error * factor)
 
                 if print_per_run:
                     print(f"Soret L_{group}q in run {self.f_runs[i]}: {l_iq[i]:.6e} K/(m*s)")
@@ -1428,7 +1470,7 @@ class PP_OCTP:
                 )
                 self._show(fig_name)
 
-            self.results[f"Soret L_{group}q/[K/(m*s)]"] = self.repacking_results(l_iq)
+            self._store(f"Soret L_{group}q/[K/(m*s)]", l_iq, l_iq_error)
 
     def self_diffusivity(
         self,
@@ -1436,13 +1478,26 @@ class PP_OCTP:
         min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
+        length_scale: float | dict | None = None,
+        solvent: str | None = None,
     ) -> None:
         """Compute self-diffusion coefficients (m²/s) for every group.
-        
+
+        Must be called before every other MSD fit, because it sets the characteristic time
+        ``t_char`` of the system:
+
+        1. For every group and run, find the time after which the per-molecule MSD stays
+           above ``L**2``, with ``L`` the characteristic length of the group (its
+           coordination-shell radius).  Below that time the motion is not diffusive yet.
+        2. ``t_char`` of a run is the largest of these times over the groups.  No fit of
+           this or any later method uses MSD points at ``t < t_char``.
+        3. With ``YH_correction`` the viscosity is fitted (from ``t_char`` on) before the
+           self-diffusivities are corrected.
+
         Parameters
         ----------
         YH_correction : bool
-            Whether to apply Yeh-Hummer correction. Default is False.
+            Whether to apply the Yeh-Hummer correction. Default is False.
         min_displacement : float
             Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
             If fitting fails with this value, it will retry with min_displacement=0.0.
@@ -1451,35 +1506,77 @@ class PP_OCTP:
             Whether to create plots. Default is False.
         print_per_run : bool
             Whether to print the self-diffusivity for each run. Default is False.
+        length_scale : float, dict or None
+            Characteristic length ``L`` in m (sigma for lj units): one value for all groups,
+            or a dict ``{group: L}``.  ``None`` (default) takes the coordination-shell
+            radii (first RDF minimum) found by :meth:`coord_number`, which must have run.
+        solvent : str or None
+            Solvent of the :meth:`coord_number` results to use when ``length_scale`` is
+            None and coordination numbers around several solvents were computed.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        yh_correction = np.zeros(len(self.f_file))
+        lengths = self._characteristic_lengths(length_scale, solvent)
+        n_runs = len(self.f_file)
+
+        # per-molecule MSDs (native units) of every run and group
+        msd_runs = []
+        for i in range(n_runs):
+            data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
+            header = read_octp2_header(self.f_file[i] / self.f_Ds)
+            file_units = self._file_units(header)
+            # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
+            per_molecule = header["meta"].get("MSD_DIVIDED_BY") == "N_i"
+            msds = {
+                group: np.array(data[f"MSD__{group}"]) / (1.0 if per_molecule else self.N_per_group[j])
+                for j, group in enumerate(self.groups)
+            }
+            msd_runs.append((np.array(data["Time"]), msds, file_units))
+
+        # 1-2. characteristic time per run: MSD of every group above L^2 from then on
+        t_char = np.zeros(n_runs)
+        for i, (time, msds, file_units) in enumerate(msd_runs):
+            time_si = 1.0 if file_units["reduced"] else file_units["time_s"]
+            length_si = 1.0 if file_units["reduced"] else file_units["length_m"]
+            for group, msd in msds.items():
+                below = np.flatnonzero(msd < (lengths[group] / length_si) ** 2)
+                if below.size and below[-1] == len(msd) - 1:
+                    raise ValueError(
+                        f"The MSD of group '{group}' in run {self.f_runs[i]} ends below the "
+                        f"squared characteristic length ({lengths[group]:.4e})^2: the run is "
+                        "too short to reach the diffusive regime, or the length is too large."
+                    )
+                crossing = time[below[-1] + 1] if below.size else time[0]
+                t_char[i] = max(t_char[i], crossing * time_si)
+        self.t_char = t_char
+        self.characteristic_length = lengths
+        for group in self.groups:
+            self.results[f"Characteristic length {group}/[m]"] = [lengths[group], 0.0, n_runs]
+        self.results["Characteristic time/[s]"] = self.repacking_results(t_char)
+
+        # 3. viscosity for the Yeh-Hummer correction, fitted from t_char on
+        yh_correction = np.zeros(n_runs)
+        yh_error = np.zeros(n_runs)
         if YH_correction:
-            if not hasattr(self, "visc"):
-                self.viscosity()
+            self.viscosity()
             xi = 2.837297
             yh_correction = xi * co.k * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
+            yh_error = np.abs(yh_correction * self.visc_err / self.visc)
 
         for j, group in enumerate(self.groups):
-            particle_count = self.N_per_group[j]
-            self_diffusivity = np.zeros(len(self.f_file))
+            self_diffusivity = np.zeros(n_runs)
+            fit_error = np.zeros(n_runs)
 
-            for i in range(len(self.f_file)):
-                data = _core.parse_octp_file(str(self.f_file[i] / self.f_Ds))
-                header = read_octp2_header(self.f_file[i] / self.f_Ds)
-                file_units = self._file_units(header)
-                time = np.array(data["Time"])
-                # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
-                divisor = 1.0 if header["meta"].get("MSD_DIVIDED_BY") == "N_i" else particle_count
-                mean_squared_displacement = np.array(data[f"MSD__{group}"]) / divisor
-
+            for i, (time, msds, file_units) in enumerate(msd_runs):
+                mean_squared_displacement = msds[group]
                 conversion_factor = file_units["diffusivity"]
-                diffusion_coefficient, time_fit, fit = self.diff_calculator(
+                slope, slope_error, time_fit, fit = self.diff_calculator(
                     time, mean_squared_displacement,
-                    min_displacement=min_displacement / file_units["length_m"])
-                self_diffusivity[i] = diffusion_coefficient * conversion_factor + yh_correction[i]
+                    min_displacement=min_displacement / file_units["length_m"],
+                    min_time=self._min_time(i, file_units), return_error=True)
+                self_diffusivity[i] = slope * conversion_factor + yh_correction[i]
+                fit_error[i] = np.hypot(slope_error * conversion_factor, yh_error[i])
 
                 if print_per_run:
                     print(f"Self diffusivity for {group} in run {self.f_runs[i]}: {self_diffusivity[i]:.6e} m^2/s")
@@ -1515,7 +1612,7 @@ class PP_OCTP:
                 if YH_correction
                 else f"Self diffusivity {group}/[m^2/s]"
             )
-            self.results[label] = self.repacking_results(self_diffusivity)
+            self._store(label, self_diffusivity, fit_error)
 
     def onsager_coeff(
         self,
@@ -1539,12 +1636,14 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        self._require_t_char()
         total_particle_count = self.N_tot
 
         for i, group1 in enumerate(self.groups):
             for j_offset in range(len(self.groups) - i):
                 group2 = self.groups[i + j_offset]
                 onsager_coefficient = np.zeros(len(self.f_file))
+                onsager_error = np.zeros(len(self.f_file))
 
                 for k in range(len(self.f_file)):
                     data = _core.parse_octp_file(str(self.f_file[k] / self.f_DO))
@@ -1567,10 +1666,12 @@ class PP_OCTP:
                         )
 
                     conversion_factor = file_units["diffusivity"]
-                    diffusion_coefficient, time_fit, fit = self.diff_calculator(
+                    slope, slope_error, time_fit, fit = self.diff_calculator(
                         time, diffusivity_data,
-                        min_displacement=min_displacement / file_units["length_m"])
-                    onsager_coefficient[k] = diffusion_coefficient * conversion_factor
+                        min_displacement=min_displacement / file_units["length_m"],
+                        min_time=self._min_time(k, file_units), return_error=True)
+                    onsager_coefficient[k] = slope * conversion_factor
+                    onsager_error[k] = abs(slope_error * conversion_factor)
 
                     if print_per_run:
                         print(f"Onsager coefficient for {group1}-{group2} in run {self.f_runs[k]}: {onsager_coefficient[k]:.6e} m^2/s")
@@ -1601,7 +1702,7 @@ class PP_OCTP:
                     )
                     self._show(fig_name)
 
-                self.results[f"Onsager {group1}{group2}/[m^2/s]"] = self.repacking_results(onsager_coefficient)
+                self._store(f"Onsager {group1}{group2}/[m^2/s]", onsager_coefficient, onsager_error)
 
     # ── output ────────────────────────────────────────────────────────────────
 
@@ -1667,64 +1768,139 @@ class PP_OCTP:
         time: np.ndarray,
         mean_squared_displacement: np.ndarray,
         min_displacement: float = 0.0,
-    ) -> tuple[float, np.ndarray, np.ndarray]:
+        min_time: float = 0.0,
+        return_error: bool = False,
+    ) -> tuple:
         """Fit MSD data to extract a transport coefficient.
 
-        Thin wrapper around the Rust implementation. Passes min_displacement to the
-        Rust function which applies the filtering internally. If fitting fails with
-        min_displacement > 0, it will retry with min_displacement=0.0 and issue a warning.
-        
-        The `min_displacement` parameter allows filtering out unphysical small-displacement
-        data points that can arise from particle caging, numerical noise, or insufficient
-        sampling at short timescales. By setting min_displacement > 0, all MSD values
-        below min_displacement^2 are excluded from the fitting procedure, ensuring that
-        only the physically meaningful diffusive regime is considered.
-        
+        Thin wrapper around the Rust implementation, which searches the log-log window
+        with a slope closest to 1 (within ``max_error``) and fits a straight line to the
+        MSD in that window.  If fitting fails with min_displacement > 0, it retries with
+        min_displacement=0.0 and issues a warning.
+
         Parameters
         ----------
         time : np.ndarray
-            Time values for MSD data.
+            Time values for MSD data (native time unit of the file).
         mean_squared_displacement : np.ndarray
             MSD values corresponding to time.
         min_displacement : float
-            Minimum displacement threshold (in meters). The Rust function will square this
-            and filter out all MSD data points below this threshold before attempting
-            the fit. If the filtered dataset is empty or fitting fails, and min_displacement > 0,
-            a warning is issued and the function retries with min_displacement=0.0.
-            Default is 0.0 (no filtering).
-            
+            Minimum root-MSD threshold, in the native length unit of the MSD.  MSD points
+            below min_displacement^2 are removed before the fit.  Default 0.0.
+        min_time : float
+            Points with ``time < min_time`` (native time unit) are removed before the fit.
+            The MSD methods pass the characteristic time set by :meth:`self_diffusivity`.
+            Default 0.0.
+        return_error : bool
+            Also return the standard error of the fitted slope.  Default False.
+
         Returns
         -------
-        tuple[float, np.ndarray, np.ndarray]
-            diffusion_coefficient : float
-                The fitted diffusion coefficient (slope of MSD vs time).
-            time_fit : np.ndarray
-                The time values used in the final fit.
-            fit : np.ndarray
-                The fitted MSD values corresponding to time_fit.
+        ``(slope, time_fit, fit)``, or ``(slope, slope_error, time_fit, fit)`` with
+        ``return_error=True``.  ``slope_error`` is the standard error of the least-squares
+        slope; neighbouring MSD points are correlated, so it underestimates the
+        statistical error and is only a lower bound.
         """
-        # Try with the given min_displacement
-        diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+        diffusion_coefficient, slope_error, time_fit, fit = _core.diff_calculator(
             time.tolist(), mean_squared_displacement.tolist(),
             self.margin, self.min_window, self.max_window, self.max_error,
-            min_displacement,
+            min_displacement, min_time,
         )
-        
+
         # If it failed (NaN) and min_displacement > 0, retry with 0.0
         if np.isnan(diffusion_coefficient) and min_displacement > 0:
             warnings.warn(f"Fitting failed with min_displacement={min_displacement}, retrying with min_displacement=0.0")
-            diffusion_coefficient, time_fit, fit = _core.diff_calculator(
+            diffusion_coefficient, slope_error, time_fit, fit = _core.diff_calculator(
                 time.tolist(), mean_squared_displacement.tolist(),
                 self.margin, self.min_window, self.max_window, self.max_error,
-                0.0,
+                0.0, min_time,
             )
-        
+
+        if return_error:
+            return diffusion_coefficient, slope_error, np.array(time_fit), np.array(fit)
         return diffusion_coefficient, np.array(time_fit), np.array(fit)
 
     def repacking_results(self, transport_property_array: np.ndarray) -> list:
         """Return [nanmean, nanstd, n_finite] for an array of transport properties."""
         mean, std, n = _core.repacking_results(transport_property_array.tolist())
         return [mean, std, n]
+
+    def _store(self, label: str, values: np.ndarray, errors: np.ndarray) -> None:
+        """Store a fitted result: per-run values and fit errors, and the results row.
+
+        The ``std`` row is the propagated fit error for a single successful run.  For more
+        runs it is the standard deviation between the runs, or with ``error_propagation``
+        the fit error propagated to the mean.
+        """
+        values = np.asarray(values, dtype=float)
+        errors = np.asarray(errors, dtype=float)
+        self.per_run[label] = (values, errors)
+        row = self.repacking_results(values)
+        ok = np.isfinite(values)
+        if row[2] == 1:
+            row[1] = float(errors[ok][0])
+        elif row[2] > 1 and self.error_propagation:
+            row[1] = float(np.sqrt(np.sum(errors[ok] ** 2)) / row[2])
+        self.results[label] = row
+
+    def per_run_results(self) -> pd.DataFrame:
+        """Per-run values and propagated fit errors of all fitted results (SI units).
+
+        One row per result and run, with columns ``result``, ``run``, ``value`` and
+        ``fit_error``.
+        """
+        rows = [
+            {"result": label, "run": run, "value": value, "fit_error": error}
+            for label, (values, errors) in self.per_run.items()
+            for run, value, error in zip(self.f_runs, values, errors)
+        ]
+        return pd.DataFrame(rows, columns=["result", "run", "value", "fit_error"])
+
+    def _require_t_char(self) -> None:
+        """Every MSD fit except the self-diffusivity needs the characteristic time."""
+        if self.t_char is None:
+            raise RuntimeError(
+                "Run self_diffusivity() first. It sets the characteristic time t_char of the "
+                "system (the time after which the MSD of every group stays above its squared "
+                "coordination-shell radius); no MSD is fitted at shorter times."
+            )
+
+    def _min_time(self, i: int, file_units: dict) -> float:
+        """Characteristic time of run *i* in the native time unit of an OCTP file."""
+        self._require_t_char()
+        return float(self.t_char[i]) / (1.0 if file_units["reduced"] else file_units["time_s"])
+
+    def _characteristic_lengths(self, length_scale, solvent: str | None) -> dict:
+        """Characteristic length (m, or sigma for lj units) of every group.
+
+        From *length_scale* (one value for all groups, or a dict per group), else from the
+        coordination-shell radii (first RDF minimum) found by :meth:`coord_number`.
+        """
+        if length_scale is not None:
+            if isinstance(length_scale, dict):
+                missing = [g for g in self.groups if g not in length_scale]
+                if missing:
+                    raise ValueError(f"length_scale has no value for the groups {missing}")
+                return {g: float(length_scale[g]) for g in self.groups}
+            return {g: float(length_scale) for g in self.groups}
+        lengths = {}
+        for group in self.groups:
+            keys = [c for c in self.results.columns
+                    if c.startswith(f"Coord Number location {group}-") and c.endswith("/[m]")]
+            if solvent is not None:
+                keys = [k for k in (f"Coord Number location {group}-{solvent}/[m]",
+                                    f"Coord Number location {solvent}-{group}/[m]")
+                        if k in self.results.columns][:1]
+            if len(keys) != 1:
+                raise ValueError(
+                    "self_diffusivity() needs the coordination-shell radius of every group, to "
+                    "find the characteristic time. Pass length_scale (in m: one number, or a "
+                    "dict {group: radius}), or run coord_number() first"
+                    + ("" if not keys else " and pass solvent=... to pick one of " + str(keys))
+                    + f". Missing or ambiguous for group '{group}'."
+                )
+            lengths[group] = float(self.results[keys[0]][0])
+        return lengths
 
     def electrical_conductivity(
         self,
@@ -1755,19 +1931,23 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
+        self._require_t_char()
         conductivity = np.zeros(len(self.f_file))
+        conductivity_error = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
             path = self.f_file[i] / self.f_econd
             file_units = self._file_units(read_octp2_header(path))
             data = _core.parse_octp_file(str(path))
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
-            slope, time_fit, fit = self.diff_calculator(
-                time, msd_all, min_displacement=min_displacement
+            slope, slope_error, time_fit, fit = self.diff_calculator(
+                time, msd_all, min_displacement=min_displacement,
+                min_time=self._min_time(i, file_units), return_error=True,
             )
             volume_native = self.volume[i] / file_units["volume_m3"]
-            conductivity[i] = (slope * file_units["electrical_conductivity"]
-                               / (volume_native * self.temperature[i]))
+            factor = file_units["electrical_conductivity"] / (volume_native * self.temperature[i])
+            conductivity[i] = slope * factor
+            conductivity_error[i] = abs(slope_error * factor)
 
             if print_per_run:
                 print(f"Electrical conductivity in run {self.f_runs[i]}: {conductivity[i]:.6e} S/m")
@@ -1793,7 +1973,7 @@ class PP_OCTP:
             )
             self._show("electrical conductivity")
 
-        self.results["Electrical conductivity/[S/m]"] = self.repacking_results(conductivity)
+        self._store("Electrical conductivity/[S/m]", conductivity, conductivity_error)
 
     def electrical_conductivity_from_onsager(
         self,
@@ -1827,48 +2007,38 @@ class PP_OCTP:
                 f"{', '.join(sorted(valid_methods))}."
             )
 
-        # Common setup
-        volume = unc.ufloat(
-            self.results["Volume/[m^3]"][0],  # type: ignore[arg-type]
-            self.results["Volume/[m^3]"][1],  # type: ignore[arg-type]
-        )
-        temperature = unc.ufloat(
-            self.results["Temperature/[K]"][0],  # type: ignore[arg-type]
-            self.results["Temperature/[K]"][1],  # type: ignore[arg-type]
-        )
+        # Per run: each run's own volume and temperature; the fit errors of the
+        # coefficients are taken as independent
+        prefactor = co.e ** 2 / (co.k * self.temperature * self.volume)
 
         if method == "direct":
-            # Onsager method
+            # Onsager method: OCTP 2.0 Onsager MSDs are divided by N_total
             total_particle_count = sum(self.N_per_group)
-            prefactor = co.e ** 2 * total_particle_count / (co.k * temperature * volume)  # type: ignore[operator]
-
-            conductivity = unc.ufloat(0, 0)
+            conductivity = np.zeros(len(self.f_runs))
+            variance = np.zeros(len(self.f_runs))
             for i, (name_i, charge_i) in enumerate(zip(ion_names, ion_charges)):
                 for j, (name_j, charge_j) in enumerate(zip(ion_names, ion_charges)):
                     if j < i:
                         continue
                     key = f"Onsager {name_i}{name_j}/[m^2/s]"
                     alt = f"Onsager {name_j}{name_i}/[m^2/s]"
-                    if key in self.results.columns:
-                        row = self.results[key]
-                    elif alt in self.results.columns:
-                        row = self.results[alt]
+                    if key in self.per_run:
+                        onsager, onsager_error = self.per_run[key]
+                    elif alt in self.per_run:
+                        onsager, onsager_error = self.per_run[alt]
                     else:
-                        raise KeyError(f"Onsager coefficient not found: '{key}'")
+                        raise KeyError(f"Onsager coefficient not found: '{key}' (run onsager_coeff() first)")
 
-                    onsager_coefficient = unc.ufloat(row[0], row[1])  # type: ignore[arg-type]
-                    partial_conductivity = onsager_coefficient * charge_i * charge_j * prefactor  # type: ignore[operator]
-                    label = f"sig {name_i}{name_j}/[S/m]"
-                    self.results[label] = [partial_conductivity.n, partial_conductivity.s, len(self.f_runs)]
+                    factor = charge_i * charge_j * total_particle_count * prefactor
+                    partial = onsager * factor
+                    partial_error = np.abs(onsager_error * factor)
+                    self._store(f"sig {name_i}{name_j}/[S/m]", partial, partial_error)
 
-                    if i == j:
-                        conductivity += partial_conductivity  # type: ignore[operator]
-                    else:
-                        conductivity += 2 * partial_conductivity  # type: ignore[operator]
+                    weight = 1.0 if i == j else 2.0
+                    conductivity += weight * partial
+                    variance += (weight * partial_error) ** 2
 
-            self.results["E conduct Ons/[S/m]"] = [
-                conductivity.n, conductivity.s, len(self.f_runs)
-            ]
+            self._store("E conduct Ons/[S/m]", conductivity, np.sqrt(variance))
 
         elif method in ("nernst-einstein", "nernst-einstein-YH"):
             # Nernst-Einstein method
@@ -1878,15 +2048,18 @@ class PP_OCTP:
             use_yh = method == "nernst-einstein-YH"
             correction_suffix = "YH_cor " if use_yh else ""
 
-            electrical_conductivity = unc.ufloat(0, 0)
+            conductivity = np.zeros(len(self.f_runs))
+            variance = np.zeros(len(self.f_runs))
             for i, ion_name in enumerate(ion_names):
                 key = f"Self diffusivity {correction_suffix}{ion_name}/[m^2/s]"
-                diffusion_coefficient = unc.ufloat(self.results[key][0], self.results[key][1])  # type: ignore[arg-type]
-                electrical_conductivity += diffusion_coefficient * particle_counts[i] * (ion_charges[i] * co.e) ** 2 / (co.k * temperature * volume)  # type: ignore[operator]
+                if key not in self.per_run:
+                    raise KeyError(f"Self-diffusivity not found: '{key}' (run self_diffusivity() first)")
+                diffusivity, diffusivity_error = self.per_run[key]
+                factor = particle_counts[i] * ion_charges[i] ** 2 * prefactor
+                conductivity += diffusivity * factor
+                variance += (diffusivity_error * factor) ** 2
 
-            self.results[f"E conduct NE{correction_suffix}/[S/m]"] = [
-                electrical_conductivity.n, electrical_conductivity.s, len(self.f_runs)
-            ]
+            self._store(f"E conduct NE{correction_suffix}/[S/m]", conductivity, np.sqrt(variance))
 
 
 # ─── module-level helpers (mirror original API) ──────────────────────────────

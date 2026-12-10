@@ -54,14 +54,17 @@ mixture.density()
 mixture.molality("OH",  "wat", hf.MOLECULAR_WEIGHTS["WAT"])
 mixture.molality("SCN", "wat", hf.MOLECULAR_WEIGHTS["WAT"])
 
-# Transport properties
-mixture.viscosity()
-mixture.self_diffusivity(YH_correction=True)
-mixture.onsager_coeff()
-
-# Structural properties with new features
-mixture.coord_number(solvent="wat", interpolate_spline=3)  # RDF with interpolation
+# 1. Structure: RDFs of the MD engine -> first-shell radius (the length scale)
+mixture.coord_number(pairs=["wat-wat", "Na-wat", "OH-wat", "SCN-wat"])  # LAMMPS compute rdf order
 mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
+
+# 2. Self-diffusivity first: the time after which every MSD stays above the squared
+#    first-shell radius is the characteristic time; no fit starts before it.
+#    With YH_correction it also fits the viscosity (3.) for the Yeh-Hummer correction.
+mixture.self_diffusivity(solvent="wat", YH_correction=True)
+
+# 4. The other transport properties (fits after the characteristic time)
+mixture.onsager_coeff()
 
 # Conductivity: from the OCTP dipole MSD file (electricalconductivity.dat) ...
 mixture.electrical_conductivity()
@@ -183,7 +186,7 @@ print(hf.DELTA_HOP)
 | `thermal_conductivity(plotting)` | Thermal conductivity (W/m/K) |
 | `self_diffusivity(YH_correction, ...)` | Self-diffusion coefficients (m²/s) |
 | `onsager_coeff(box_size_check, ...)` | Onsager cross-coefficients (m²/s) |
-| `coord_number(solvent, interpolate_spline, ...)` | Coordination number from RDF with interpolation |
+| `coord_number(pairs, atoms, interpolate_spline, ...)` | First RDF peak, first-shell radius and coordination number from LAMMPS `compute rdf` or `gmx rdf` output |
 | `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
 | `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties (LAMMPS fix ave/time or GROMACS .xvg) with time-based filtering |
 | `pressure / tot_energy / pot_energy(ensemble="nvt", ...)` | Mean pressure / total / potential energy of the NPT, NVT or NVE phase (e.g. NVE energy conservation) |
@@ -211,23 +214,47 @@ mixture.pot_energy(filter_time=1000)
 
 Filtering is applied only to plotted data, not to the computed averages stored in `results`.
 
-### RDF Interpolation
+### RDFs and coordination numbers
 
-The `coord_number` method supports Akima1DInterpolator-based interpolation for smoother RDF analysis:
+OCTP 2 computes no RDF of its own. `coord_number` reads the RDF output of the MD engine:
 
-```python
-# No interpolation (default)
-mixture.coord_number(solvent="wat")
+- **LAMMPS**: `rdf_lammps.dat`, written by `compute rdf` and `fix ave/time ... c_rdf[*] mode vector`.
+  The file names no pairs, so pass them in the order of the `compute rdf` command. With `ave running`
+  the last block (the average over the run) is used. The coordination number is the one of LAMMPS.
 
-# Interpolate with 3 subdivisions per interval (4x denser grid)
-mixture.coord_number(solvent="wat", interpolate_spline=3)
+  ```
+  compute rdf all rdf 200 1 1 3 1 4 1     # Ow-Ow Na-Ow Cl-Ow
+  fix rdfout all ave/time 500 100 50000 c_rdf[*] file rdf_lammps.dat mode vector ave running
+  ```
+  ```python
+  mixture.coord_number(pairs=["wat-wat", "na-wat", "cl-wat"])
+  ```
+- **GROMACS**: `rdf_gmx_*.xvg`, written by `gmx rdf -ref ... -sel ...`. The pairs are named from the
+  reference (`@ subtitle`) and the selections (legends). Map atom names to groups (a name equal to a
+  group needs no entry). The coordination number is 4π ρ_B ∫ g(r) r² dr with ρ_B = N_B / V, so the
+  selected atom must occur once per molecule.
 
-# High-density interpolation (50x denser grid)
-mixture.coord_number(solvent="wat", interpolate_spline=50)
-```
+  ```bash
+  gmx rdf -f nvt_prod.xtc -s nvt_prod.tpr -ref 'name NA' -sel 'name OW' 'name CL' -o rdf_gmx_NA.xvg
+  ```
+  ```python
+  mixture.coord_number(atoms={"OW": "SOL"})   # pairs NA-SOL, NA-CL
+  ```
 
-- `interpolate_spline=None`, `0`, or `1`: No interpolation
-- `interpolate_spline>1`: Interpolate with that many subdivisions per original interval
+Other names or glob patterns: `mixture.filenames(rdf="my_rdf_*.xvg")`. A pair `A-B` is the distribution
+of B around A. Per pair, `results` holds `RDF peak location A-B/[m]`, `RDF peak height A-B`,
+`Coord Number location A-B/[m]` (the first minimum after the first peak: the first-shell radius) and
+`Coord Number value A-B` (B within the first shell of an A), as mean and std over the runs;
+`rdf_df` holds the mean and std of g(r) and of the coordination number. The first peak must rise
+above `peak_min` (default g = 1), so noise before the first shell is not taken for it; a pair
+without one gives NaN. Check dilute pairs (ion-ion) by eye.
+
+`self_diffusivity(solvent="wat")` takes the first-shell radius of every group around the solvent
+(`Coord Number location <group>-wat/[m]`) as its characteristic length; pass `length_scale=...` to
+set it by hand.
+
+`interpolate_spline=n` (n > 1) interpolates g(r) with an Akima spline on a grid n times finer
+before the search (scale `neighbor_count` with it).
 
 ### Module-level functions
 

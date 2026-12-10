@@ -12,6 +12,7 @@ from octp_pp import _octp_pp as core
 DATA = Path(__file__).parent / "data_octp2"
 LEGACY = Path(__file__).parent.parent / "examples" / "data"
 LOOSE_FIT = dict(min_window=3, max_window=10, max_error=0.6, margin=0.0)  # 1000-step fixtures
+TINY_L = 1e-12  # m; the 1000-step fixtures never reach a coordination shell, so t_char = first time
 LMP_FILES = dict(diff_self="diffself.dat", diff_onsager="diffonsag.dat", viscosity="viscosity.dat",
                  thermal_conductivity="tconductivity.dat",
                  electrical_conductivity="econductivity.dat", log="log.txt")
@@ -37,7 +38,7 @@ def test_legacy_lammps_output_requires_octp_pp_0_2_7():
     pp = octp.PP_OCTP(LEGACY, ["run_1"], groups=["wat", "Na", "OH", "SCN"], dt=2)
     pp.filenames(diff_self="diffself.dat", diff_onsager="diffonsag.dat", log="log.lammps")
     with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
-        pp.self_diffusivity()
+        pp.self_diffusivity(length_scale=TINY_L)
 
 
 def test_newer_octp_major_version_is_rejected(tmp_path):
@@ -62,7 +63,7 @@ def test_prerelease_output_without_version_warns():
 
 def test_lammps_counts_volume_and_units_from_header():
     pp = _lammps()
-    pp.self_diffusivity()
+    pp.self_diffusivity(length_scale=TINY_L)
     pp.onsager_coeff()
     assert pp.units_name == "real" and pp.units_source == "OCTP header"
     assert pp.N_source == "SPECIES_MOLECULES header"
@@ -78,7 +79,7 @@ def test_per_molecule_msds_are_not_divided_twice():
     for pp in (divided, raw):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # pre-release header warning of the raw files
-            pp.self_diffusivity()
+            pp.self_diffusivity(length_scale=TINY_L)
             pp.onsager_coeff()
     for key in ("Self diffusivity wat/[m^2/s]", "Self diffusivity met/[m^2/s]",
                 "Onsager watwat/[m^2/s]", "Onsager watmet/[m^2/s]", "Onsager metmet/[m^2/s]"):
@@ -88,7 +89,7 @@ def test_per_molecule_msds_are_not_divided_twice():
 
 def test_gromacs_counts_and_units():
     pp = _gromacs()
-    pp.self_diffusivity()
+    pp.self_diffusivity(length_scale=TINY_L)
     assert pp.units_name == "gromacs"
     assert list(pp.N_per_group) == [384, 12, 12]
     assert pp.volume[0] == pytest.approx(12.16699982e-27, rel=1e-9)
@@ -103,7 +104,7 @@ def test_unit_detection_from_log_files():
 
 def test_output_units_conversion():
     pp = _lammps(output_units="metal")
-    pp.self_diffusivity()
+    pp.self_diffusivity(length_scale=TINY_L)
     d_si = pp.results["Self diffusivity wat/[m^2/s]"][0]
     metal = pp.results_in()
     assert metal["Self diffusivity wat/[Angstrom^2/ps]"][0] == pytest.approx(d_si / 1e-8)
@@ -182,6 +183,9 @@ def _header_sigma_factor(path):
 @pytest.mark.parametrize("engine", ["lammps", "gromacs"])
 def test_electrical_conductivity_from_dipole_msd(engine):
     pp = _lammps() if engine == "lammps" else _gromacs()
+    with pytest.raises(RuntimeError, match="self_diffusivity"):
+        pp.electrical_conductivity()
+    pp.self_diffusivity(length_scale=TINY_L)
     pp.electrical_conductivity()
     sigma = pp.results["Electrical conductivity/[S/m]"][0]
     path = pp.f_file[0] / pp.f_econd
@@ -194,6 +198,7 @@ def test_electrical_conductivity_from_dipole_msd(engine):
 
 def test_electrical_conductivity_from_onsager_is_available():
     pp = _gromacs()
+    pp.self_diffusivity(length_scale=TINY_L)
     pp.onsager_coeff()
     pp.electrical_conductivity_from_onsager(ion_names=["NA", "CL"], ion_charges=[1, -1])
     assert np.isfinite(pp.results["E conduct Ons/[S/m]"][0])
@@ -234,6 +239,11 @@ def test_structured_units_header_and_soret(tmp_path):
         "#Time\tMSD__A_q\tMSD__B_q\n"
         + rows + "\n"
     )
+    (run / "selfdiffusivity.dat").write_text(
+        "#OCTP_VERSION: 2.0.0\n#UNITS: real\n#MSD_DIVIDED_BY: N_i\n"
+        "#SPECIES_MOLECULES: A=100 B=100\n#Time\tMSD__A\tMSD__B\n"
+        + "\n".join(f"{t} {6.0 * t} {6.0 * t}" for t in range(1, 21)) + "\n"
+    )
     header = octp.read_octp2_header(run / "soret.dat")
     assert header["meta"]["ENGINE"] == "lammps"
     assert header["meta"]["PROPERTY"] == "soret"
@@ -241,6 +251,7 @@ def test_structured_units_header_and_soret(tmp_path):
 
     pp = octp.PP_OCTP(tmp_path, ["run_1"], groups=["A", "B"])
     pp.changefit(min_window=5, max_window=15, max_error=0.05, margin=0.0)
+    pp.self_diffusivity(length_scale=1e-12)
     pp.soret()
     assert pp.units_name == "real"
     assert pp.volume[0] == pytest.approx(20.0e-27, rel=1e-9)
