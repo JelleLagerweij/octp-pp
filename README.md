@@ -42,7 +42,7 @@ mixture = octp.PP_OCTP(
     "data",
     [f"run_{i}" for i in range(1, 6)],
     groups=["wat", "Na", "OH", "SCN"],
-    dt=2,           # timestep in fs
+    dt=2*si.FEMTO*si.SECOND,   # timestep
     plotting=True,  # interactive Plotly figures
 )
 
@@ -52,12 +52,13 @@ mixture.changefit(Minc=7, Mmax=45, er_max=0.05)
 
 # State properties
 mixture.density()
-mixture.molality("OH",  "wat", hf.MOLECULAR_WEIGHTS["WAT"])
-mixture.molality("SCN", "wat", hf.MOLECULAR_WEIGHTS["WAT"])
+molar_mass_water = hf.MOLECULAR_WEIGHTS["WAT"]*si.GRAM/si.MOL
+mixture.molality("OH",  "wat", molar_mass_water)
+mixture.molality("SCN", "wat", molar_mass_water)
 
 # 1. Structure: RDFs of the MD engine -> first-shell radius (the length scale)
 mixture.coord_number(pairs=["wat-wat", "Na-wat", "OH-wat", "SCN-wat"])  # LAMMPS compute rdf order
-mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
+mixture.bond_angles(smoothing_width=5*si.DEGREES)  # angular smoothing
 
 # 2. Time scale, without a fit: the time after which the MSD per molecule of every group
 #    stays above the squared length scale is the characteristic time (one per run).
@@ -128,7 +129,7 @@ volume, pressure, energy) is derived from the base units of the style, with the
 dimensional analysis checked at compile time.
 
 ```python
-mixture = octp.PP_OCTP("data", runs, groups=["wat", "met"], dt=1, units="metal")
+mixture = octp.PP_OCTP("data", runs, groups=["wat", "met"], dt=1*si.FEMTO*si.SECOND, units="metal")
 octp.unit_system("real")["viscosity"]   # 1.01325e-10 Pa*s per atm*fs
 ```
 
@@ -154,9 +155,23 @@ A plain number raises `Missing units!`, a quantity of another dimension `Wrong u
 `characteristic_time` returns a time quantity with one value per run, and every MSD fit
 (`viscosity`, `thermal_conductivity`, `soret`, `self_diffusivity`, `onsager_coeff`,
 `electrical_conductivity`) takes the start of its fit window as the required argument
-`min_time`. The result table stays in SI floats (see below). Some older inputs are still plain
-numbers: `dt` (native time unit), `filter_time` (ps), `check_successful` (ns) and
-`min_displacement` (m).
+`min_time`. The result table stays in SI floats (see below). All inputs with a dimension:
+
+| Input | Quantity | Example |
+|---|---|---|
+| `PP_OCTP(dt)` | timestep (needed for the time axis of LAMMPS thermo files only) | `2*si.FEMTO*si.SECOND` |
+| `check_successful(minimum_duration)` | time | `15*si.NANO*si.SECOND` |
+| `filter_time` of the thermo plots | time | `0.5*si.PICO*si.SECOND` |
+| `characteristic_time(length_scale)` | length | `3*si.ANGSTROM` |
+| `min_time` of every MSD fit | time | `t_char` |
+| `min_displacement` of `self_diffusivity` and `onsager_coeff` | length | `2*si.ANGSTROM` |
+| `molality(..., molecular_weight_solvent)` | molar mass | `18.015*si.GRAM/si.MOL` |
+| `bond_angles(start, stop, smoothing_width)` | angle | `5*si.DEGREES` |
+
+`min_displacement=d` removes the MSD points below `d**2`, with the MSD of one particle as plotted
+(6x the value in the OCTP file). Charge numbers of ions are plain numbers. The low-level
+`diff_calculator` and the functions of `octp_pp.helpers` work on plain arrays and numbers in the
+units given in their documentation.
 
 ### Output units
 
@@ -228,12 +243,12 @@ print(hf.DELTA_HOP)
 |---|---|
 | `filenames(**kwargs)` | Set LAMMPS output file names |
 | `changefit(margin, Minc, Mmax, er_max)` | Tune MSD log-log fitting |
-| `check_successful(T_min)` | Drop runs shorter than T_min ns |
+| `check_successful(minimum_duration)` | Drop runs shorter than `minimum_duration` (a time) |
 | `mandatory_properties()` | Volume, box size, temperature, particle counts |
 | `pressure(plotting, filter_time)` | Pressure (Pa) with time-based filtering |
 | `density()` | Density (kg/m³) from NPT run |
 | `molarity(group)` | Molarity (mol/L) |
-| `molality(group, solvent, MW_solvent)` | Molality (mol/kg) |
+| `molality(group, solvent, MW_solvent)` | Molality (mol/kg), with the molar mass of the solvent |
 | `characteristic_time(length_scale, solvent, plotting)` | Characteristic time of every run from the self-diffusion MSDs (no fit); returns it as a time quantity, the `min_time` of the fits |
 | `viscosity(min_time, msd_type, plotting)` | Shear + bulk viscosity (Pa·s) |
 | `thermal_conductivity(min_time, plotting)` | Thermal conductivity (W/m/K) |
@@ -251,18 +266,18 @@ All optional methods call `mandatory_properties()` automatically if it has not y
 
 ### Time-based Filtering
 
-Several methods support `filter_time` parameter for exponential weighted moving average filtering of time-series data. The filter window is specified in **femtoseconds (fs)** and is automatically converted to the appropriate number of data points based on the actual time spacing in the data:
+Several methods support `filter_time` parameter for exponential weighted moving average filtering of time-series data. The filter window is a time quantity and is automatically converted to the appropriate number of data points based on the actual time spacing in the data:
 
 ```python
-# Apply 500 fs moving average filter to pressure data
-mixture.pressure(filter_time=500)
+# Apply a 0.5 ps moving average filter to pressure data
+mixture.pressure(filter_time=0.5*si.PICO*si.SECOND)
 
 # Filter thermodynamic property data
-mixture.read_thermoprop('v_TotEn', 'nvt', filter_time=5000)
+mixture.read_thermoprop('v_TotEn', 'nvt', filter_time=5*si.PICO*si.SECOND)
 
 # Filter energy data
-mixture.tot_energy(filter_time=1000)
-mixture.pot_energy(filter_time=1000)
+mixture.tot_energy(filter_time=1*si.PICO*si.SECOND)
+mixture.pot_energy(filter_time=1*si.PICO*si.SECOND)
 ```
 
 Filtering is applied only to plotted data, not to the computed averages stored in `results`.

@@ -115,6 +115,18 @@ _DIMENSIONS = {
 }
 
 
+def _value_in(value, unit, name: str, kind: str, example: str) -> float | np.ndarray:
+    """``value / unit`` of a si-units quantity with the dimension of *unit* (as in FeOs:
+    ``Missing units!`` for a plain number, ``Wrong units!`` for another dimension)."""
+    angle = isinstance(unit, si.Angle)
+    if not isinstance(value, (si.SIObject, si.Angle)):
+        raise ValueError(f"Missing units! {name} must be a {kind} (si-units quantity, e.g. "
+                         f"{name}={example}), got {value!r}.")
+    if angle != isinstance(value, si.Angle) or (not angle and not value.has_unit(unit)):
+        raise ValueError(f"Wrong units! {name} must be a {kind}, got {value}.")
+    return value / unit
+
+
 def _split_label(column: str) -> tuple[str, str]:
     """``"Viscosity all/[Pa*s]"`` -> ``("Viscosity all", "Pa*s")``; no unit -> ``"-"``."""
     name, sep, unit = column.rpartition("/[")
@@ -345,8 +357,9 @@ class PP_OCTP:
     groups:
         OCTP group names in any order, e.g. ``['wat', 'Na', 'OH', 'SCN']``.
     dt:
-        Timestep in native time units (fs for LAMMPS ``real``).  Converts step
-        numbers to time for the thermo plots.
+        Timestep, a time quantity (e.g. ``2*si.FEMTO*si.SECOND``; a plain number in tau for
+        reduced lj units).  Converts the ``TimeStep`` column of LAMMPS thermo files to time
+        (thermo plots, :meth:`check_successful`); GROMACS ``.xvg`` files hold the time.
     units:
         Unit system of the simulation: a LAMMPS ``units`` style (``lj``, ``real``,
         ``metal``, ``si``, ``cgs``, ``electron``, ``micro``, ``nano``) or ``gromacs``.
@@ -390,9 +403,13 @@ class PP_OCTP:
     Units
     -----
     Inputs with a dimension are si-units quantities (``import si_units as si``), as in
-    FeOs: ``length_scale=3*si.ANGSTROM``, ``min_time=10*si.PICO*si.SECOND``.  A plain number
-    raises ``Missing units!``, a quantity of another dimension ``Wrong units!``.  Only
-    reduced lj units (without ``lj_scales``) take plain numbers.  Results are SI floats with
+    FeOs: ``dt=2*si.FEMTO*si.SECOND``, ``check_successful(15*si.NANO*si.SECOND)``,
+    ``filter_time=0.5*si.PICO*si.SECOND``, ``length_scale=3*si.ANGSTROM``,
+    ``min_time=10*si.PICO*si.SECOND``, ``min_displacement=2*si.ANGSTROM``, the molar mass of
+    :meth:`molality` (``18.015*si.GRAM/si.MOL``) and the angles of :meth:`bond_angles`
+    (``5*si.DEGREES``).  A plain number raises ``Missing units!``, a quantity of another
+    dimension ``Wrong units!``.  Only reduced lj units (without ``lj_scales``) take plain
+    numbers (for times and lengths, in tau and sigma).  Results are SI floats with
     the unit in the key (``Viscosity all/[Pa*s]``), and :meth:`store` writes the units in a
     row of their own (read back with :func:`read_results`).
 
@@ -416,7 +433,7 @@ class PP_OCTP:
         folder: str | Path,
         f_runs: list[str],
         groups: list[str],
-        dt: float = 1.0,
+        dt=None,
         plotting: bool = False,
         figures: dict | None = None,
         units: str | None = None,
@@ -537,14 +554,16 @@ class PP_OCTP:
 
     # ── pre-flight check ──────────────────────────────────────────────────────
 
-    def check_successful(self, minimum_duration_ns: float) -> None:
-        """Drop runs whose production phase is shorter than *minimum_duration_ns* ns."""
+    def check_successful(self, minimum_duration) -> None:
+        """Drop runs whose NVT production phase is shorter than *minimum_duration*, a time
+        quantity (e.g. ``15*si.NANO*si.SECOND``; a plain number in tau for reduced lj units)."""
         self._resolve_units()
+        duration = self._as_si(minimum_duration, "time", "minimum_duration",
+                               "15*si.NANO*si.SECOND") / self.units["time_s"]
         successful_runs = []
         for i, run in enumerate(self.f_runs):
             data = self._parse_thermo(self._thermo_path(i, "nvt"))
-            time = np.array(data["time"])
-            if time[-1] * self.units["time_s"] > minimum_duration_ns * 1e-9:
+            if self._thermo_time(data)[-1] > duration:
                 successful_runs.append(run)
         print(len(successful_runs), "statistically successful runs for", self.f_folder)
         self.f_runs = successful_runs
@@ -555,11 +574,12 @@ class PP_OCTP:
 
     # ── mandatory properties ──────────────────────────────────────────────────
 
-    def mandatory_properties(self, filter_time: float | None = None, plotting: bool = False) -> None:
+    def mandatory_properties(self, filter_time=None, plotting: bool = False) -> None:
         """Compute volume, box size, temperature, and particle counts.
 
         This is called automatically by every optional method if it has not
-        yet been run.
+        yet been run.  *filter_time* (a time quantity) smooths the plotted temperature, as in
+        :meth:`read_thermoprop`.
         """
         self._resolve_units()
 
@@ -581,7 +601,7 @@ class PP_OCTP:
 
             if self.plotting or plotting:
                 plot_data = np.copy(temperature_i)
-                time = np.array(data["time"])
+                time = self._thermo_time(data)
                 plot_data = self._time_filter(time, plot_data, filter_time)
                 fig = self._get_fig("temperature NVT")
                 fig.add_trace(go.Scatter(
@@ -700,28 +720,23 @@ class PP_OCTP:
             return self.lj_units
         return unit_system(name)
 
-    def _as_si(self, value, dimension: str, name: str):
+    def _as_si(self, value, dimension: str, name: str, example: str | None = None):
         """SI value (float or array) of the input *name*, a si-units quantity of *dimension*.
 
         Reduced lj units take plain numbers (in sigma, tau, ...) and refuse quantities;
         physical units take quantities only (``Missing units!`` for a plain number).
         """
-        unit, key, example = _DIMENSIONS[dimension]
-        if isinstance(value, si.SIObject):
-            if self.units["reduced"]:
-                raise ValueError(
-                    f"{name}={value}: LAMMPS lj (reduced) units take plain numbers (in "
-                    f"{self.units[key[:-2] + '_label']}). A quantity with units needs the SI "
-                    "value of sigma, epsilon and the mass: PP_OCTP(..., lj_scales=dict("
-                    "sigma=..., epsilon=..., mass=...))."
-                )
-            if not value.has_unit(unit):
-                raise ValueError(f"Wrong units! {name} must be a {dimension}, got {value}.")
-            return value / unit
-        if self.units["reduced"]:
-            return np.asarray(value, dtype=float) if np.ndim(value) else float(value)
-        raise ValueError(f"Missing units! {name} must be a {dimension} (si-units quantity, "
-                         f"e.g. {name}={example}), got {value!r}.")
+        unit, key, default_example = _DIMENSIONS[dimension]
+        if not self.units["reduced"]:
+            return _value_in(value, unit, name, dimension, example or default_example)
+        if isinstance(value, (si.SIObject, si.Angle)):
+            raise ValueError(
+                f"{name}={value}: LAMMPS lj (reduced) units take plain numbers (in "
+                f"{self.units[key[:-2] + '_label']}). A quantity with units needs the SI "
+                "value of sigma, epsilon and the mass: PP_OCTP(..., lj_scales=dict("
+                "sigma=..., epsilon=..., mass=...))."
+            )
+        return np.asarray(value, dtype=float) if np.ndim(value) else float(value)
 
     def _from_si(self, value, dimension: str):
         """A si-units quantity (a plain number for reduced lj units) of an SI value."""
@@ -744,7 +759,8 @@ class PP_OCTP:
     def _parse_thermo(self, path: str | Path) -> dict:
         """Read a thermo file: LAMMPS ``fix ave/time`` output or GROMACS ``gmx energy`` .xvg.
 
-        Adds ``time`` (native time units).  For .xvg files the GROMACS terms are also
+        Adds ``time`` (native time units; ``None`` for a LAMMPS file without ``dt``, see
+        :meth:`_thermo_time`).  For .xvg files the GROMACS terms are also
         available under the LAMMPS-style names used by octp-pp: ``c_T`` (Temperature),
         ``c_P`` (Pressure), ``v_TotEn`` (Total Energy), ``v_PotEn`` (Potential),
         ``v_Volume`` (Volume) and ``v_Density`` (Density).
@@ -762,23 +778,33 @@ class PP_OCTP:
             data["time"] = np.array(data["Time"]) * self._native_per_ps()  # xvg time in ps
         else:
             data = dict(_core.parse_thermoprop(str(path)))
-            data["time"] = np.array(data["TimeStep"]) * self.dt
+            data["time"] = (None if self.dt is None else np.array(data["TimeStep"])
+                            * self._as_si(self.dt, "time", "dt", "2*si.FEMTO*si.SECOND")
+                            / self.units["time_s"])
         return data
 
-    def _time_filter(self, time: np.ndarray, values: np.ndarray,
-                     filter_time: float | None) -> np.ndarray:
-        """Exponentially weighted moving average over a window of *filter_time* ps.
+    def _thermo_time(self, data: dict) -> np.ndarray:
+        """Time (native units) of a thermo file read by :meth:`_parse_thermo`."""
+        if data["time"] is None:
+            raise ValueError("dt is required to convert the TimeStep column of the LAMMPS "
+                             "thermo files to time: PP_OCTP(..., dt=2*si.FEMTO*si.SECOND), the "
+                             "timestep of the run.")
+        return np.asarray(data["time"])
 
-        The window is converted to the native time unit of the data (``time`` is in
-        native units, e.g. fs for LAMMPS real, ps for GROMACS; for lj units the window is
-        taken in tau) and then to a number of samples; windows shorter than one sample
-        leave the data unchanged.  Used for plotted data only.
+    def _time_filter(self, time: np.ndarray, values: np.ndarray, filter_time) -> np.ndarray:
+        """Exponentially weighted moving average over a window of *filter_time*.
+
+        *filter_time* is a time quantity (a plain number in tau for reduced lj units).  The
+        window is converted to the native time unit of the data (``time`` is in native
+        units, e.g. fs for LAMMPS real, ps for GROMACS) and then to a number of samples;
+        windows shorter than one sample leave the data unchanged.  Used for plotted data
+        only.
         """
         values = np.asarray(values, dtype=float)
         if filter_time is None or len(time) < 2:
             return values
         spacing = float(time[1] - time[0])
-        window = filter_time * self._native_per_ps()
+        window = self._as_si(filter_time, "time", "filter_time") / self.units["time_s"]
         if spacing <= 0 or window <= spacing:
             return values
         return pd.DataFrame(values).ewm(span=window / spacing).mean().values.flatten()
@@ -814,7 +840,7 @@ class PP_OCTP:
         property: str,
         ensemble: str = "nvt",
         plotting: bool = False,
-        filter_time: float | None = None,
+        filter_time=None,
     ) -> list[np.ndarray]:
         """Read a property from thermo property files for ALL runs at once.
         
@@ -826,9 +852,10 @@ class PP_OCTP:
             The ensemble type: 'nve', 'nvt', or 'npt'. Default is 'nvt'.
         plotting : bool
             Whether to create a plot with data from all runs. Default is False.
-        filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
-            If None, no filtering is applied. Default is None.
+        filter_time : time quantity or None
+            Window of the exponentially weighted moving average of the plotted data, e.g.
+            ``0.5*si.PICO*si.SECOND`` (a plain number in tau for reduced lj units).  None
+            (default): no filtering.
             
         Returns
         -------
@@ -864,7 +891,7 @@ class PP_OCTP:
             
             # Plot if requested - apply filtering only to plotted data
             if self.plotting or plotting:
-                time = np.array(data["time"])
+                time = self._thermo_time(data)
                 plot_data = np.array(data[property])
                 plot_data = self._time_filter(time, plot_data, filter_time)
                 fig = self._get_fig(f"{property} {ensemble}")
@@ -892,16 +919,17 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         ensemble: str = "nvt",
-        filter_time: float | None = None,
+        filter_time=None,
         print_per_run: bool = False,
     ) -> None:
         """Compute average pressure (Pa) over the production run.
         
         Parameters
         ----------
-        filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
-            If None, no filtering is applied. Default is None.
+        filter_time : time quantity or None
+            Window of the exponentially weighted moving average of the plotted data, e.g.
+            ``0.5*si.PICO*si.SECOND`` (a plain number in tau for reduced lj units).  None
+            (default): no filtering.
         print_per_run : bool
             Whether to print the pressure for each run. Default is False.
         """
@@ -918,7 +946,7 @@ class PP_OCTP:
                 print(f"Pressure for run {self.f_runs[i]}: {pressure_list[-1]:.6e} Pa")
 
             if self.plotting or plotting:
-                time = np.array(data["time"])
+                time = self._thermo_time(data)
                 pressure_plot = self._time_filter(time, pressure_i, filter_time)
                 fig = self._get_fig(f"pressure {ensemble}")
                 fig.add_trace(go.Scatter(
@@ -944,24 +972,24 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         ensemble: str = "nvt",
-        filter_time: float | None = None,
-        unit_conversion: float | None = None,
+        filter_time=None,
         print_per_run: bool = False,
     ) -> None:
         """Compute average total energy (kJ).
         
         Parameters
         ----------
-        filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
-            If None, no filtering is applied. Default is None.
+        filter_time : time quantity or None
+            Window of the exponentially weighted moving average of the plotted data, e.g.
+            ``0.5*si.PICO*si.SECOND`` (a plain number in tau for reduced lj units).  None
+            (default): no filtering.
         print_per_run : bool
             Whether to print the total energy for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
-        conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
+        conversion_factor = self.units["energy_kj_per_mol"]
         total_energy_list = []
         for i in range(len(self.f_file)):
             data = self._parse_thermo(self._thermo_path(i, ensemble))
@@ -972,7 +1000,7 @@ class PP_OCTP:
                 print(f"Total energy for run {self.f_runs[i]}: {total_energy_list[-1]:.6e} kJ")
 
             if self.plotting or plotting:
-                time = np.array(data["time"])
+                time = self._thermo_time(data)
                 total_energy_plot = self._time_filter(time, total_energy_i, filter_time) * conversion_factor
                 fig = self._get_fig(f"total energy {ensemble}")
                 fig.add_trace(go.Scatter(
@@ -998,24 +1026,24 @@ class PP_OCTP:
         self,
         plotting: bool = False,
         ensemble: str = "nvt",
-        filter_time: float | None = None,
-        unit_conversion: float | None = None,
+        filter_time=None,
         print_per_run: bool = False,
     ) -> None:
         """Compute average potential energy (kJ).
         
         Parameters
         ----------
-        filter_time : float or None
-            Time window in ps for exponential weighted moving average filtering of the plotted data; converted to the native time unit of the data (tau for lj units).
-            If None, no filtering is applied. Default is None.
+        filter_time : time quantity or None
+            Window of the exponentially weighted moving average of the plotted data, e.g.
+            ``0.5*si.PICO*si.SECOND`` (a plain number in tau for reduced lj units).  None
+            (default): no filtering.
         print_per_run : bool
             Whether to print the potential energy for each run. Default is False.
         """
         if not self.mandatory_ran:
             self.mandatory_properties(filter_time=filter_time, plotting=plotting)
 
-        conversion_factor = self.units["energy_kj_per_mol"] if unit_conversion is None else unit_conversion
+        conversion_factor = self.units["energy_kj_per_mol"]
         potential_energy_list = []
         for i in range(len(self.f_file)):
             data = self._parse_thermo(self._thermo_path(i, ensemble))
@@ -1026,7 +1054,7 @@ class PP_OCTP:
                 print(f"Potential energy for run {self.f_runs[i]}: {potential_energy_list[-1]:.6e} kJ")
 
             if self.plotting or plotting:
-                time = np.array(data["time"])
+                time = self._thermo_time(data)
                 potential_energy_plot = self._time_filter(time, potential_energy_i, filter_time) * conversion_factor
                 fig = self._get_fig(f"potential energy {ensemble}")
                 fig.add_trace(go.Scatter(
@@ -1107,7 +1135,7 @@ class PP_OCTP:
             float(np.mean(molarity)), float(np.std(molarity)), len(self.f_file)
         ]
 
-    def molality(self, group: str, solvent_group: str, molecular_weight_solvent: float, print_per_run: bool = False) -> None:
+    def molality(self, group: str, solvent_group: str, molecular_weight_solvent, print_per_run: bool = False) -> None:
         """Compute molality of *group* in mol/kg_solvent.
         
         Parameters
@@ -1116,8 +1144,8 @@ class PP_OCTP:
             The group name to compute molality for.
         solvent_group : str
             The solvent group name.
-        molecular_weight_solvent : float
-            Molecular weight of the solvent in g/mol.
+        molecular_weight_solvent : molar mass quantity
+            Molar mass of the solvent, e.g. ``18.015*si.GRAM/si.MOL``.
         print_per_run : bool
             Whether to print the molality for each run. Default is False.
         """
@@ -1133,7 +1161,9 @@ class PP_OCTP:
         particle_count = self.N_per_group[idx]
         idx_s = self.groups.index(solvent_group)
         solvent_particle_count = self.N_per_group[idx_s]
-        molality = particle_count / (solvent_particle_count * (molecular_weight_solvent / 1000.0))
+        molar_mass = _value_in(molecular_weight_solvent, si.KILOGRAM / si.MOL,
+                               "molecular_weight_solvent", "molar mass", "18.015*si.GRAM/si.MOL")
+        molality = particle_count / (solvent_particle_count * molar_mass)
         
         if print_per_run:
             print(f"Molality of {group} for run {self.f_runs[0]}: {molality:.6e} mol/kg")
@@ -1369,21 +1399,28 @@ class PP_OCTP:
 
     def bond_angles(
         self,
-        start: float | None = None,
-        stop: float | None = None,
+        start=None,
+        stop=None,
         plotting: bool = False,
-        smoothing_width: float | None = None,
+        smoothing_width=None,
     ) -> None:
         """Plot and store bond-angle distributions.
-        
+
         Parameters
         ----------
-        smoothing_width : float or None
-            Smoothing width for angle distribution in degrees.
-            If None, no smoothing is applied. Default is None.
+        start, stop : angle quantity or None
+            Range of the angle axis of the plot, e.g. ``90*si.DEGREES``.  None: automatic.
+        smoothing_width : angle quantity or None
+            Smoothing width of the angle distribution, e.g. ``5*si.DEGREES``.  None (default):
+            no smoothing.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
+        start, stop, smoothing_width = (
+            None if value is None else _value_in(value, si.DEGREES, name, "angle", "5*si.DEGREES")
+            for value, name in ((start, "start"), (stop, "stop"),
+                                (smoothing_width, "smoothing_width"))
+        )
 
         for i in range(len(self.f_file)):
             data = _core.parse_bond_angle(str(self.f_file[i] / self.f_bond_angle))

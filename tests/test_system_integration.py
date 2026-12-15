@@ -3,6 +3,7 @@ from pathlib import Path
 
 import octp_pp as octp
 import pytest
+import si_units as si
 
 DATA_DIR = Path(__file__).parent.parent / "examples" / "data"
 
@@ -16,7 +17,7 @@ def mixture():
             str(DATA_DIR),
             [f"run_{i}" for i in range(1, 6)],
             groups=["wat", "Na", "OH", "SCN"],
-            dt=2,
+            dt=2 * si.FEMTO * si.SECOND,
             plotting=False,
         )
     except Exception as e:
@@ -38,7 +39,7 @@ def test_full_workflow(mixture):
     )
     mixture.changefit(margin=0.1, min_window=12, max_window=45, max_error=0.08)
     with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
-        mixture.check_successful(minimum_duration_ns=50)
+        mixture.check_successful(50 * si.NANO * si.SECOND)
     with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
         mixture.mandatory_properties()
 

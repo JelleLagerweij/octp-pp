@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 import scipy.integrate as inter
+import si_units as si
 
 import octp_pp as octp
 
@@ -51,7 +52,7 @@ def _lammps_pp(tmp_path, blocks, mode="running"):
     (run / "selfdiffusivity.dat").write_text(_header("lammps", "real"))
     (run / "nvt_prod.dat").write_text("# thermo\n# TimeStep c_T\n0 300.0\n10 300.0\n")
     _lammps_rdf(run / "rdf_lammps.dat", blocks, mode)
-    return octp.PP_OCTP(tmp_path, ["run1"], groups=["A", "B"], dt=1)
+    return octp.PP_OCTP(tmp_path, ["run1"], groups=["A", "B"], dt=si.FEMTO * si.SECOND)
 
 
 def test_lammps_rdf_last_running_block(tmp_path):

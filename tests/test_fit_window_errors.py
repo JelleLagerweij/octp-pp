@@ -48,6 +48,9 @@ def _make_runs(tmp_path, n_runs, units="real"):
 
 
 def _pp(tmp_path, n_runs=1, units_header="real", **kwargs):
+    """The runs of _make_runs; the thermo files hold the steps 0 and 10 (dt 1 fs by default,
+    1 tau in reduced lj units)."""
+    kwargs.setdefault("dt", 1.0 if units_header == "lj" and "lj_scales" not in kwargs else FS)
     pp = octp.PP_OCTP(tmp_path, _make_runs(tmp_path, n_runs, units_header), groups=["A", "B"],
                       **kwargs)
     pp.changefit(margin=0.0, min_window=5, max_window=50, max_error=0.05)

@@ -43,7 +43,8 @@ def _gromacs(**kwargs):
 def test_legacy_lammps_output_requires_octp_pp_0_2_7():
     if not LEGACY.exists():
         pytest.skip("legacy example data not found")
-    pp = octp.PP_OCTP(LEGACY, ["run_1"], groups=["wat", "Na", "OH", "SCN"], dt=2)
+    pp = octp.PP_OCTP(LEGACY, ["run_1"], groups=["wat", "Na", "OH", "SCN"],
+                      dt=2 * si.FEMTO * si.SECOND)
     pp.filenames(diff_self="diffself.dat", diff_onsager="diffonsag.dat", log="log.lammps")
     with pytest.raises(octp.OCTPFormatError, match=r"octp-pp==0\.2\.7"):
         pp.characteristic_time(length_scale=TINY_L)
@@ -171,9 +172,11 @@ def test_thermo_ensemble_selection_and_run_length():
     temps = pp.read_thermoprop("Temperature")       # GROMACS term name
     assert np.allclose(temps[0], pp.read_thermoprop("c_T")[0])  # LAMMPS-style alias
     # the 2 ps fixture run is longer than 1e-6 ns and shorter than 1 ns
-    pp.check_successful(minimum_duration_ns=1e-6)
+    with pytest.raises(ValueError, match="Missing units"):
+        pp.check_successful(1.0)
+    pp.check_successful(1e-6 * si.NANO * si.SECOND)
     assert pp.f_runs == ["run_1"]
-    pp.check_successful(minimum_duration_ns=1.0)
+    pp.check_successful(si.NANO * si.SECOND)
     assert pp.f_runs == []
 
 
@@ -210,16 +213,19 @@ def test_electrical_conductivity_from_onsager_is_available():
 
 def test_time_filter_uses_native_time_units():
     """A 1 ps filter window smooths fs data (LAMMPS real) and ps data (GROMACS) identically."""
+    ps = si.PICO * si.SECOND
     values = np.random.default_rng(1).normal(size=500)
     lmp = octp.PP_OCTP(DATA / "lammps_real", ["run_1"], groups=["wat", "met"], units="real")
     gmx = octp.PP_OCTP(DATA / "gromacs", ["run_1"], groups=["SOL"], units="gromacs")
     t_fs = np.arange(500) * 10.0      # 10 fs sampling
     t_ps = np.arange(500) * 0.01      # the same sampling in ps
-    smoothed_fs = lmp._time_filter(t_fs, values, filter_time=1.0)
-    smoothed_ps = gmx._time_filter(t_ps, values, filter_time=1.0)
+    with pytest.raises(ValueError, match="Missing units"):
+        lmp._time_filter(t_fs, values, filter_time=1.0)
+    smoothed_fs = lmp._time_filter(t_fs, values, filter_time=1.0 * ps)
+    smoothed_ps = gmx._time_filter(t_ps, values, filter_time=1.0 * ps)
     assert np.allclose(smoothed_fs, smoothed_ps)
     assert not np.allclose(smoothed_fs, values)                      # 1 ps = 100 samples
-    assert np.allclose(lmp._time_filter(t_fs, values, 0.005), values)  # window < sample spacing
+    assert np.allclose(lmp._time_filter(t_fs, values, 0.005 * ps), values)  # window < sample spacing
     assert np.allclose(lmp._time_filter(t_fs, values, None), values)
 
 
