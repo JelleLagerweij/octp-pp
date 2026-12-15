@@ -16,6 +16,7 @@ import si_units as si
 import uncertainties as unc
 from plotly.subplots import make_subplots
 from scipy.interpolate import Akima1DInterpolator
+from scipy.ndimage import gaussian_filter1d
 
 from . import _octp_pp as _core  # type: ignore[import-untyped]
 
@@ -1237,38 +1238,45 @@ class PP_OCTP:
         return out
 
     @staticmethod
-    def _first_shell(r: np.ndarray, g: np.ndarray, cn: np.ndarray, neighbor_count: int,
-                     peak_min: float) -> tuple[float, float, float, float]:
+    def _first_shell(r: np.ndarray, g: np.ndarray, cn: np.ndarray, smoothing: float,
+                     min_drop: float) -> tuple[float, float, float, float]:
         """First peak (r, g) and first minimum (r, coordination number) of one RDF.
 
-        The first peak is the first local maximum once g(r) exceeds *peak_min*, the
-        minimum the lowest g(r) between it and the next local maximum.  NaN if not found.
+        Walks along g(r), smoothed with a Gaussian of standard deviation *smoothing* (unit of
+        *r*).  The highest point so far is the first peak once the curve has dropped *min_drop*
+        below it, and the lowest point after it the first minimum once the curve has risen
+        *min_drop* above it, so smaller wiggles before, on and after the peak do not count.
+        Both are then read from g(r) itself, within *smoothing* of the place found.  NaN if
+        the curve never drops or rises that much.
         """
-        nan = (np.nan,) * 4
-        above = np.flatnonzero(g > peak_min)
-        if above.size == 0:
-            return nan
-        gl = g.tolist()
-        # local_maximum_finder skips neighbor_count points after its start
-        peak = _core.local_maximum_finder(gl, max(int(above[0]) - neighbor_count, 0),
-                                          neighbor_count)
-        if g[peak] <= peak_min:
-            return nan
-        nxt = _core.local_maximum_finder(gl, peak, neighbor_count)
-        if nxt <= peak + neighbor_count or nxt >= len(g) - neighbor_count:
-            return nan  # fallback of local_maximum_finder: no (second) maximum
-        imin = peak + int(np.argmin(g[peak:nxt]))
-        return float(r[peak]), float(g[peak]), float(r[imin]), float(cn[imin])
+        width = smoothing / (r[1] - r[0])  # in bins
+        smooth = gaussian_filter1d(g, width, mode="nearest") if width > 0 else g
+        dropped = np.flatnonzero(smooth < np.maximum.accumulate(smooth) - min_drop)
+        if dropped.size == 0:
+            return (np.nan,) * 4
+        after = smooth[dropped[0]:]
+        risen = np.flatnonzero(after > np.minimum.accumulate(after) + min_drop)
+        if risen.size == 0:
+            return (np.nan,) * 4
+        peak = int(np.argmax(smooth[:dropped[0]]))
+        low = int(dropped[0]) + int(np.argmin(after[:risen[0]]))
+        n = round(width)
+        lo = max(peak - n, 0)
+        peak = lo + int(np.argmax(g[lo:peak + n + 1]))
+        lo = max(low - n, peak)
+        low = lo + int(np.argmin(g[lo:low + n + 1]))
+        return float(r[peak]), float(g[peak]), float(r[low]), float(cn[low])
 
     def coord_number(
         self,
         pairs: list[str] | None = None,
         atoms: dict | None = None,
+        solvent: str | None = None,
         plotting: bool = False,
-        neighbor_count: int = 3,
+        smoothing=None,
+        min_drop: float = 0.1,
         interpolate_spline: int | None = None,
         min_value: float = 1e-6,
-        peak_min: float = 1.0,
         print_per_run: bool = False,
     ) -> None:
         """RDFs, first-shell radius and coordination numbers from the RDF output of the
@@ -1292,13 +1300,16 @@ class PP_OCTP:
         mean number of B within the first shell of an A. Stores per pair, as mean and std
         over the runs:
 
-        * ``RDF peak location A-B/[m]`` and ``RDF peak height A-B``: the first maximum;
+        * ``RDF peak location A-B/[m]`` and ``RDF peak height A-B``: the first peak;
         * ``Coord Number location A-B/[m]``: the first minimum after it, the radius of the
-          first coordination shell (the characteristic length of :meth:`self_diffusivity`);
+          first coordination shell (a characteristic length for :meth:`characteristic_time`);
         * ``Coord Number value A-B``: the coordination number at that radius.
 
-        A pair without a first peak above *peak_min* and a minimum after it gives NaN.
-        Check the RDFs of dilute pairs (ion-ion) by eye: few pairs give noisy RDFs.
+        The search ignores noise: it runs on the smoothed g(r), and a maximum is the first peak
+        only once g(r) drops *min_drop* below it, a minimum only once g(r) rises *min_drop*
+        above it.  The peak can be lower than 1 (ions of equal charge).  A pair without such a
+        peak and minimum gives NaN.  Check dilute pairs (ion-ion) by eye: with few samples the
+        noise can exceed *min_drop*.
         ``self.rdf_df`` holds the radius ``r`` (file units) and, per pair, the mean and std
         of g(r) (``g(r)_m_A-B``, ``g(r)_e_A-B``) and of the coordination number
         (``coor_m_A-B``, ``coor_e_A-B``) on the grid of the first run.
@@ -1309,19 +1320,23 @@ class PP_OCTP:
             LAMMPS only: names ``"A-B"`` of the RDF pairs in compute order.
         atoms : dict
             GROMACS only: ``{atom name or selection: group}``.
+        solvent : str or None
+            Only the pairs with this group, e.g. ``"wat"``: the RDFs that show the
+            characteristic lengths.  Default: all pairs.
         plotting : bool
             Plot g(r) and the coordination number per pair.
-        neighbor_count : int
-            A local maximum is higher than this many points on both sides. Scale it with
-            *interpolate_spline*. Default 3.
+        smoothing : length quantity (plain number in sigma for reduced lj units)
+            Standard deviation of the Gaussian that smooths g(r) for the search (not for the
+            plots and the stored values; 0 times a length: none).  Default
+            ``0.1*si.ANGSTROM`` (0.03 sigma).
+        min_drop : float
+            Drop of g(r) after the first peak, and rise after the first minimum, that a wiggle
+            must reach to count.  Default 0.1.
         interpolate_spline : int or None
             Subdivisions per bin for an Akima interpolation of g(r) before the search
             (None, 0 or 1: none).
         min_value : float
             Onset of g(r) for the interpolation (linear below it). Default 1e-6.
-        peak_min : float
-            The first peak must rise above this g(r), so that noise before the first
-            shell is not taken for it. Default 1.
         print_per_run : bool
             Print the first-shell radius and coordination number of every run.
         """
@@ -1335,11 +1350,20 @@ class PP_OCTP:
                 raise ValueError(f"Run {self.f_runs[k]} has RDF pairs {list(run)}, run "
                                  f"{self.f_runs[0]} has {labels}")
 
+        if solvent is not None:
+            labels = [p for p in labels
+                      if p.startswith(f"{solvent}-") or p.endswith(f"-{solvent}")]
+            if not labels:
+                raise ValueError(f"No RDF pair with the solvent '{solvent}' in {list(runs[0])}")
+
         r_common = runs[0][labels[0]][0]
         if interpolate_spline is not None and interpolate_spline > 1 and len(r_common) > 1:
             r_common = np.linspace(r_common[0], r_common[-1],
                                    (len(r_common) - 1) * interpolate_spline + 1)
         to_m = self.units["length_m"]
+        if smoothing is None:
+            smoothing = 0.03 if self.units["reduced"] else 0.1 * si.ANGSTROM
+        smoothing = self._as_si(smoothing, "length", "smoothing", "0.1*si.ANGSTROM") / to_m
         df = pd.DataFrame({"r": r_common})
 
         for pair in labels:
@@ -1355,7 +1379,7 @@ class PP_OCTP:
                         below = r_common < r[onset[0]]
                         g_new[below] = np.interp(r_common[below], r, g)
                     g, cn, r = g_new, np.interp(r_common, r, cn), r_common
-                shells[k] = self._first_shell(r, g, cn, neighbor_count, peak_min)
+                shells[k] = self._first_shell(r, g, cn, smoothing, min_drop)
                 g_runs.append(np.interp(r_common, r, g, left=0.0, right=np.nan))
                 cn_runs.append(np.interp(r_common, r, cn, left=0.0, right=np.nan))
                 if print_per_run:
@@ -1396,8 +1420,9 @@ class PP_OCTP:
         if np.isfinite(loc[0]):
             fig.add_trace(go.Scatter(
                 x=[loc[0]], y=[val[0]], mode="markers", name="First shell (mean ± std)",
-                error_x={"value": loc[1], "visible": True},
-                error_y={"value": val[1], "visible": True},
+                # without a type plotly reads the value as a percentage
+                error_x={"type": "constant", "value": loc[1], "visible": True},
+                error_y={"type": "constant", "value": val[1], "visible": True},
                 marker={"color": "red", "size": 10}), secondary_y=True)
             fig.update_yaxes(range=[0, max(1.0, 2.5 * val[0])], secondary_y=True)
         fig.update_yaxes(range=[0, None], secondary_y=False)

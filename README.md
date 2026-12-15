@@ -255,7 +255,7 @@ print(hf.DELTA_HOP)
 | `thermal_conductivity(min_time, plotting)` | Thermal conductivity (W/m/K) |
 | `self_diffusivity(min_time, YH_correction, ...)` | Self-diffusion coefficients (m²/s); the Yeh-Hummer correction uses the viscosity of `viscosity()`, which must run first |
 | `onsager_coeff(min_time, ...)` | Onsager cross-coefficients (m²/s) |
-| `coord_number(pairs, atoms, interpolate_spline, ...)` | First RDF peak, first-shell radius and coordination number from LAMMPS `compute rdf` or `gmx rdf` output |
+| `coord_number(pairs, atoms, solvent, ...)` | First RDF peak, first-shell radius and coordination number from LAMMPS `compute rdf` or `gmx rdf` output |
 | `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
 | `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties (LAMMPS fix ave/time or GROMACS .xvg) with time-based filtering |
 | `pressure / tot_energy / pot_energy(ensemble="nvt", ...)` | Mean pressure / total / potential energy of the NPT, NVT or NVE phase (e.g. NVE energy conservation) |
@@ -314,16 +314,21 @@ Other names or glob patterns: `mixture.filenames(rdf="my_rdf_*.xvg")`. A pair `A
 of B around A. Per pair, `results` holds `RDF peak location A-B/[m]`, `RDF peak height A-B`,
 `Coord Number location A-B/[m]` (the first minimum after the first peak: the first-shell radius) and
 `Coord Number value A-B` (B within the first shell of an A), as mean and std over the runs;
-`rdf_df` holds the mean and std of g(r) and of the coordination number. The first peak must rise
-above `peak_min` (default g = 1), so noise before the first shell is not taken for it; a pair
-without one gives NaN. Check dilute pairs (ion-ion) by eye.
+`rdf_df` holds the mean and std of g(r) and of the coordination number. `solvent="wat"` keeps only the
+pairs with the solvent, the RDFs that show the characteristic lengths.
+
+The search for the first shell ignores noise. It runs on g(r) smoothed over `smoothing` (default
+`0.1*si.ANGSTROM`), and a maximum is the first peak only once g(r) drops `min_drop` (default 0.1) below
+it, a minimum only once g(r) rises `min_drop` above it. The peak can be lower than 1, as for ions of
+equal charge. A pair without such a peak and minimum gives NaN. Check dilute pairs (ion-ion) by eye:
+with few samples the noise can exceed `min_drop`.
 
 `characteristic_time(solvent="wat")` takes the first-shell radius of every group around the solvent
 (`Coord Number location <group>-wat/[m]`) as its characteristic length; pass `length_scale=...` to
 set it by hand, e.g. `3*si.ANGSTROM` from the RDFs by eye.
 
 `interpolate_spline=n` (n > 1) interpolates g(r) with an Akima spline on a grid n times finer
-before the search (scale `neighbor_count` with it).
+before the search.
 
 ### Module-level functions
 

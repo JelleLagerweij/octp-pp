@@ -115,6 +115,45 @@ def test_gmx_rdf_coordination_from_density(tmp_path):
         {"A": r_min * 1e-10, "B": r_min * 1e-10})
 
 
+def _like_charges(r):
+    """RDF of ions of equal charge: a first peak below 1 (0.7 at 3.5 A), then a dip to 0.35 at
+    4.5 A and a second peak of 1 at 6 A."""
+    return np.interp(r, [2.5, 3.3, 3.7, 4.5, 6.0, 7.0, 8.0], [0.0, 0.7, 0.7, 0.35, 1.0, 0.8, 1.0])
+
+
+def test_first_peak_below_one_with_noise(tmp_path):
+    """Wiggles before and on the first peak are ignored, and the peak may be lower than 1."""
+    rng = np.random.default_rng(1)
+    noisy = np.where(R > 1.5, _like_charges(R) + rng.normal(0.0, 0.03, len(R)), 0.0)
+    pp = _lammps_pp(tmp_path, [(_g(R), noisy)])
+    pp.coord_number(pairs=["A-A", "B-B"])
+    assert pp.results["RDF peak location B-B/[m]"][0] == pytest.approx(3.5e-10, abs=0.35e-10)
+    assert pp.results["Coord Number location B-B/[m]"][0] == pytest.approx(4.5e-10, abs=0.15e-10)
+
+
+def test_solvent_selects_the_pairs(tmp_path):
+    pp = _lammps_pp(tmp_path, [(_g(R), _g(R))])
+    pp._show = lambda name: None
+    pp.coord_number(pairs=["A-A", "B-B"], solvent="A", plotting=True)
+    assert "Coord Number location A-A/[m]" in pp.results
+    assert not [c for c in pp.results if "B-B" in c]
+    assert list(pp.figures) == ["RDF A-A"]
+    with pytest.raises(ValueError, match="solvent 'C'"):
+        pp.coord_number(pairs=["A-A", "B-B"], solvent="C")
+    with pytest.raises(TypeError, match="Missing units! smoothing"):
+        pp.coord_number(pairs=["A-A", "B-B"], smoothing=0.1)
+
+
+def test_first_shell_error_bar_is_the_standard_deviation(tmp_path):
+    """Not a percentage, the default of plotly for a single value."""
+    pp = _lammps_pp(tmp_path, [(_g(R), _g(R))])
+    pp._show = lambda name: None
+    pp.coord_number(pairs=["A-A", "B-B"], plotting=True)
+    marker = pp.figures["RDF A-A"].data[-1]
+    assert marker.error_x.type == marker.error_y.type == "constant"
+    assert marker.error_x.value == pytest.approx(pp.results["Coord Number location A-A/[m]"][1] * 1e10)
+
+
 def test_noise_below_one_is_no_first_peak(tmp_path):
     noise = np.where(R > 3.0, 0.2 + 0.05 * np.sin(R * 40), 0.0)
     pp = _lammps_pp(tmp_path, [(_g(R), noise)])
