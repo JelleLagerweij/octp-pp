@@ -11,8 +11,8 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import scipy.constants as co
-import si_units as si
 import scipy.integrate as inter
+import si_units as si
 import uncertainties as unc
 from plotly.subplots import make_subplots
 from scipy.interpolate import Akima1DInterpolator
@@ -105,6 +105,12 @@ def lj_unit_system(sigma, epsilon, mass) -> dict:
         epsilon = epsilon / si.NAV
     if isinstance(mass, si.SIObject) and mass.has_unit(si.KILOGRAM / si.MOL):
         mass = mass / si.NAV
+    for value, unit, name, kind, example in (
+        (sigma, si.METER, "sigma", "length", "3.405*si.ANGSTROM"),
+        (epsilon, si.JOULE, "epsilon", "energy (or epsilon/k_B, a temperature)", "119.8*si.KELVIN"),
+        (mass, si.KILOGRAM, "mass", "mass (or a molar mass)", "39.948*si.GRAM/si.MOL"),
+    ):
+        _value_in(value, unit, name, kind, example)
     return dict(_core.lj_unit_system(sigma, epsilon, mass))
 
 
@@ -117,13 +123,14 @@ _DIMENSIONS = {
 
 def _value_in(value, unit, name: str, kind: str, example: str) -> float | np.ndarray:
     """``value / unit`` of a si-units quantity with the dimension of *unit* (as in FeOs:
-    ``Missing units!`` for a plain number, ``Wrong units!`` for another dimension)."""
+    ``Missing units!`` for a plain number, ``Wrong units!`` for another dimension; both are a
+    ``TypeError``)."""
     angle = isinstance(unit, si.Angle)
     if not isinstance(value, (si.SIObject, si.Angle)):
-        raise ValueError(f"Missing units! {name} must be a {kind} (si-units quantity, e.g. "
-                         f"{name}={example}), got {value!r}.")
+        raise TypeError(f"Missing units! {name} must be a {kind} (si-units quantity, e.g. "
+                        f"{name}={example}), got {value!r}.")
     if angle != isinstance(value, si.Angle) or (not angle and not value.has_unit(unit)):
-        raise ValueError(f"Wrong units! {name} must be a {kind}, got {value}.")
+        raise TypeError(f"Wrong units! {name} must be a {kind}, got {value}.")
     return value / unit
 
 
@@ -373,8 +380,8 @@ class PP_OCTP:
         ``units``.  Default: ``si``, and ``lj`` for a simulation in reduced lj units.
         Results are computed in SI internally (reduced units for lj without ``lj_scales``).
     lj_scales:
-        Only for simulations in LAMMPS ``lj`` units: ``dict(sigma=..., epsilon=...,
-        mass=...)`` as si-units quantities (see :func:`lj_unit_system`).  The reduced units
+        Only for simulations in LAMMPS ``lj`` units: ``{"sigma": ..., "epsilon": ...,
+        "mass": ...}`` as si-units quantities (see :func:`lj_unit_system`).  The reduced units
         then become physical units, with SI results and inputs as for the other unit
         systems.  Without ``lj_scales`` an lj simulation stays in reduced units: inputs such
         as ``length_scale`` and ``min_time`` are plain numbers (in sigma and tau), results
@@ -711,8 +718,8 @@ class PP_OCTP:
         if self.units["reduced"]:
             warnings.warn("LAMMPS lj (reduced) units: inputs and results are reduced numbers "
                           "(the SI labels of the result keys do not apply; results_in() and "
-                          "store() label them in lj units). Pass lj_scales=dict(sigma=..., "
-                          "epsilon=..., mass=...) to PP_OCTP for SI units.")
+                          "store() label them in lj units). Pass lj_scales={'sigma': ..., "
+                          "'epsilon': ..., 'mass': ...} to PP_OCTP for SI units.")
 
     def _unit_system(self, name: str) -> dict:
         """Unit system *name*; ``lj`` is the physical one of ``lj_scales`` if given."""
@@ -730,11 +737,11 @@ class PP_OCTP:
         if not self.units["reduced"]:
             return _value_in(value, unit, name, dimension, example or default_example)
         if isinstance(value, (si.SIObject, si.Angle)):
-            raise ValueError(
+            raise TypeError(
                 f"{name}={value}: LAMMPS lj (reduced) units take plain numbers (in "
                 f"{self.units[key[:-2] + '_label']}). A quantity with units needs the SI "
-                "value of sigma, epsilon and the mass: PP_OCTP(..., lj_scales=dict("
-                "sigma=..., epsilon=..., mass=...))."
+                "value of sigma, epsilon and the mass: PP_OCTP(..., lj_scales={"
+                "'sigma': ..., 'epsilon': ..., 'mass': ...})."
             )
         return np.asarray(value, dtype=float) if np.ndim(value) else float(value)
 
@@ -786,9 +793,9 @@ class PP_OCTP:
     def _thermo_time(self, data: dict) -> np.ndarray:
         """Time (native units) of a thermo file read by :meth:`_parse_thermo`."""
         if data["time"] is None:
-            raise ValueError("dt is required to convert the TimeStep column of the LAMMPS "
-                             "thermo files to time: PP_OCTP(..., dt=2*si.FEMTO*si.SECOND), the "
-                             "timestep of the run.")
+            raise TypeError("dt is required to convert the TimeStep column of the LAMMPS "
+                            "thermo files to time: PP_OCTP(..., dt=2*si.FEMTO*si.SECOND), the "
+                            "timestep of the run.")
         return np.asarray(data["time"])
 
     def _time_filter(self, time: np.ndarray, values: np.ndarray, filter_time) -> np.ndarray:
@@ -2027,7 +2034,7 @@ class PP_OCTP:
         u = self._unit_system(target) if target != "si" else unit_system("si")
         if sim_reduced and target != "lj":
             raise ValueError(f"Results in reduced lj units cannot be converted to '{target}': "
-                             "pass lj_scales=dict(sigma=..., epsilon=..., mass=...) to PP_OCTP "
+                             "pass lj_scales={'sigma': ..., 'epsilon': ..., 'mass': ...} to PP_OCTP "
                              "for physical units.")
         if u["reduced"] != sim_reduced:
             raise ValueError("lj output needs a simulation in lj units (or lj_scales).")
@@ -2183,7 +2190,7 @@ class PP_OCTP:
     def _fit_start(self, min_time) -> np.ndarray:
         """Start of the fit window of every run, in s (tau for reduced lj units)."""
         if min_time is None:
-            raise ValueError(
+            raise TypeError(
                 "min_time is required: the start of the fit window of the MSD, a time "
                 "quantity (one value, or one per run). Normally the characteristic time: "
                 "t_char = characteristic_time(length_scale=...), then min_time=t_char. "

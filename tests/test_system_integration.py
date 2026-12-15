@@ -12,24 +12,18 @@ DATA_DIR = Path(__file__).parent.parent / "examples" / "data"
 def mixture():
     if not DATA_DIR.exists():
         pytest.skip("Test data directory not found")
-    try:
-        return octp.PP_OCTP(
-            str(DATA_DIR),
-            [f"run_{i}" for i in range(1, 6)],
-            groups=["wat", "Na", "OH", "SCN"],
-            dt=2 * si.FEMTO * si.SECOND,
-            plotting=False,
-        )
-    except Exception as e:
-        pytest.skip(f"Failed to create PP_OCTP: {e}")
-        return None
+    return octp.PP_OCTP(
+        str(DATA_DIR),
+        [f"run_{i}" for i in range(1, 6)],
+        groups=["wat", "Na", "OH", "SCN"],
+        dt=2 * si.FEMTO * si.SECOND,
+        plotting=False,
+    )
 
 
 def test_full_workflow(mixture):
     """The example data is OCTP 1.x output: this octp-pp version must refuse it and point
     to octp-pp 0.2.7 (the OCTP 2.0 workflow is covered by test_octp2_format.py)."""
-    if mixture is None:
-        pytest.skip("No mixture")
     mixture.filenames(
         density='density.dat', diff_self='diffself.dat', diff_onsager='diffonsag.dat',
         thermo_prop_nvt='nvt_prod.dat', thermo_prop_npt='npt_prod.dat',

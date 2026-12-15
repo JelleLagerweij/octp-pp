@@ -1,9 +1,10 @@
 """Characteristic time, the start of the fit window (min_time), fit errors and their propagation."""
+import warnings
+
 import numpy as np
+import octp_pp as octp
 import pytest
 import si_units as si
-
-import octp_pp as octp
 
 TIME = np.arange(10, 2010, 10.0)  # fs (LAMMPS real)
 FS = si.FEMTO * si.SECOND
@@ -59,9 +60,9 @@ def _pp(tmp_path, n_runs=1, units_header="real", **kwargs):
 
 def test_fits_require_min_time_and_characteristic_time_a_length(tmp_path):
     pp = _pp(tmp_path)
-    with pytest.raises(ValueError, match="min_time is required"):
+    with pytest.raises(TypeError, match="min_time is required"):
         pp.viscosity()
-    with pytest.raises(ValueError, match="min_time is required"):
+    with pytest.raises(TypeError, match="min_time is required"):
         pp.self_diffusivity()
     with pytest.raises(ValueError, match="coord_number"):
         pp.characteristic_time()  # no length_scale and no coordination numbers
@@ -71,13 +72,13 @@ def test_fits_require_min_time_and_characteristic_time_a_length(tmp_path):
 
 def test_inputs_with_a_dimension_need_units(tmp_path):
     pp = _pp(tmp_path)
-    with pytest.raises(ValueError, match="Missing units"):
+    with pytest.raises(TypeError, match="Missing units"):
         pp.characteristic_time(length_scale=3e-10)
-    with pytest.raises(ValueError, match="Wrong units"):
+    with pytest.raises(TypeError, match="Wrong units"):
         pp.characteristic_time(length_scale=3 * si.SECOND)
-    with pytest.raises(ValueError, match="Missing units"):
+    with pytest.raises(TypeError, match="Missing units"):
         pp.viscosity(min_time=400.0)
-    with pytest.raises(ValueError, match="Wrong units"):
+    with pytest.raises(TypeError, match="Wrong units"):
         pp.viscosity(min_time=si.ANGSTROM)
     with pytest.raises(ValueError, match="3 values for 1 runs"):
         pp.viscosity(min_time=np.array([1.0, 2.0, 3.0]) * FS)
@@ -117,10 +118,9 @@ def test_min_time_is_one_value_or_one_per_run(tmp_path):
 
 def test_min_displacement_compares_the_mean_squared_displacement(tmp_path):
     """MSD points whose MSD (6x the file value, MSD/6) is below min_displacement**2 are not fitted."""
-    import warnings
     pp = _pp(tmp_path, plotting=True)
     pp._show = lambda name: None
-    with pytest.raises(ValueError, match="Missing units"):
+    with pytest.raises(TypeError, match="Missing units"):
         pp.self_diffusivity(min_time=0 * FS, min_displacement=np.sqrt(30.0) * 1e-10)
     # MSD = 6 * SLOPE * t reaches 30 A^2 at 500 fs for A, and at 1000 fs for B (half the MSD).
     # Compared with the file value instead, no point would remain: the fit would fail and be
@@ -136,7 +136,7 @@ def test_min_displacement_compares_the_mean_squared_displacement(tmp_path):
 def test_single_run_reports_the_fit_error(tmp_path):
     pp = _pp(tmp_path)
     pp.self_diffusivity(min_time=pp.characteristic_time(length_scale=L_NOISE))
-    value, error = pp.per_run["Self diffusivity A/[m^2/s]"]
+    _, error = pp.per_run["Self diffusivity A/[m^2/s]"]
     assert error[0] > 0
     assert pp.results["Self diffusivity A/[m^2/s]"][1] == pytest.approx(error[0])
     table = pp.per_run_results()
@@ -215,11 +215,11 @@ def test_characteristic_time_without_a_fit(tmp_path):
 def test_reduced_lj_units_take_plain_numbers(tmp_path):
     """lj without lj_scales: plain numbers in sigma and tau, no conversion to SI."""
     pp = _pp(tmp_path, units_header="lj")
-    with pytest.raises(ValueError, match="lj_scales"):
+    with pytest.raises(TypeError, match="lj_scales"):
         pp.characteristic_time(length_scale=L_NOISE)
     t_char = pp.characteristic_time(length_scale={"A": np.sqrt(35.7), "B": np.sqrt(5.85)})
     np.testing.assert_allclose(t_char, [T_NOISE])  # tau, a plain array
-    with pytest.raises(ValueError, match="lj_scales"):
+    with pytest.raises(TypeError, match="lj_scales"):
         pp.viscosity(min_time=T_NOISE * FS)
     pp.viscosity(min_time=t_char)
     pp.self_diffusivity(min_time=t_char, YH_correction=True)
@@ -237,10 +237,14 @@ def test_reduced_lj_units_take_plain_numbers(tmp_path):
 def test_lj_scales_give_si_units(tmp_path):
     """lj with sigma, epsilon and the mass (argon): the reduced units become physical units."""
     sigma, eps_k = 3.405 * si.ANGSTROM, 119.8 * si.KELVIN
-    scales = dict(sigma=sigma, epsilon=eps_k, mass=39.948 * si.GRAM / si.MOL)
+    scales = {"sigma": sigma, "epsilon": eps_k, "mass": 39.948 * si.GRAM / si.MOL}
     units = octp.lj_unit_system(**scales)
     tau = units["time_s"]
     assert tau == pytest.approx(2.1563e-12, rel=1e-4)
+    with pytest.raises(TypeError, match="Missing units! sigma"):
+        octp.lj_unit_system(**{**scales, "sigma": 3.405})
+    with pytest.raises(TypeError, match="Wrong units! epsilon"):
+        octp.lj_unit_system(**{**scales, "epsilon": 1 * si.SECOND})
     pp = _pp(tmp_path, units_header="lj", lj_scales=scales)
     t_char = pp.characteristic_time(length_scale={"A": np.sqrt(35.7) * sigma, "B": np.sqrt(5.85) * sigma})
     np.testing.assert_allclose(t_char / si.SECOND, [T_NOISE * tau])

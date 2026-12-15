@@ -4,19 +4,18 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+import octp_pp as octp
 import pytest
 import si_units as si
-
-import octp_pp as octp
 from octp_pp import _octp_pp as core
 
 DATA = Path(__file__).parent / "data_octp2"
 LEGACY = Path(__file__).parent.parent / "examples" / "data"
-LOOSE_FIT = dict(min_window=3, max_window=10, max_error=0.6, margin=0.0)  # 1000-step fixtures
+LOOSE_FIT = {"min_window": 3, "max_window": 10, "max_error": 0.6, "margin": 0.0}  # 1000-step fixtures
 TINY_L = 1e-12 * si.METER  # the 1000-step fixtures never reach a shell: t_char = first time
-LMP_FILES = dict(diff_self="diffself.dat", diff_onsager="diffonsag.dat", viscosity="viscosity.dat",
-                 thermal_conductivity="tconductivity.dat",
-                 electrical_conductivity="econductivity.dat", log="log.txt")
+LMP_FILES = {"diff_self": "diffself.dat", "diff_onsager": "diffonsag.dat", "viscosity": "viscosity.dat",
+             "thermal_conductivity": "tconductivity.dat",
+             "electrical_conductivity": "econductivity.dat", "log": "log.txt"}
 
 
 def _lammps(folder="lammps_real", **kwargs):
@@ -172,7 +171,7 @@ def test_thermo_ensemble_selection_and_run_length():
     temps = pp.read_thermoprop("Temperature")       # GROMACS term name
     assert np.allclose(temps[0], pp.read_thermoprop("c_T")[0])  # LAMMPS-style alias
     # the 2 ps fixture run is longer than 1e-6 ns and shorter than 1 ns
-    with pytest.raises(ValueError, match="Missing units"):
+    with pytest.raises(TypeError, match="Missing units"):
         pp.check_successful(1.0)
     pp.check_successful(1e-6 * si.NANO * si.SECOND)
     assert pp.f_runs == ["run_1"]
@@ -192,7 +191,7 @@ def _header_sigma_factor(path):
 @pytest.mark.parametrize("engine", ["lammps", "gromacs"])
 def test_electrical_conductivity_from_dipole_msd(engine):
     pp = _lammps() if engine == "lammps" else _gromacs()
-    with pytest.raises(ValueError, match="min_time is required"):
+    with pytest.raises(TypeError, match="min_time is required"):
         pp.electrical_conductivity()
     pp.electrical_conductivity(min_time=_diffusivity(pp))
     sigma = pp.results["Electrical conductivity/[S/m]"][0]
@@ -219,7 +218,7 @@ def test_time_filter_uses_native_time_units():
     gmx = octp.PP_OCTP(DATA / "gromacs", ["run_1"], groups=["SOL"], units="gromacs")
     t_fs = np.arange(500) * 10.0      # 10 fs sampling
     t_ps = np.arange(500) * 0.01      # the same sampling in ps
-    with pytest.raises(ValueError, match="Missing units"):
+    with pytest.raises(TypeError, match="Missing units"):
         lmp._time_filter(t_fs, values, filter_time=1.0)
     smoothed_fs = lmp._time_filter(t_fs, values, filter_time=1.0 * ps)
     smoothed_ps = gmx._time_filter(t_ps, values, filter_time=1.0 * ps)

@@ -1,10 +1,9 @@
 """RDFs from LAMMPS compute rdf and gmx rdf output: first shell and coordination number."""
 import numpy as np
+import octp_pp as octp
 import pytest
 import scipy.integrate as inter
 import si_units as si
-
-import octp_pp as octp
 
 R = np.arange(0.025, 10.0, 0.05)          # Angstrom, bin centres as in compute rdf
 VOLUME_A3 = 20000.0                         # 20 nm^3, as in the headers below
@@ -68,9 +67,9 @@ def test_lammps_rdf_last_running_block(tmp_path):
 
 
 def test_lammps_rdf_ave_one_averages_blocks(tmp_path):
-    r, g, cn = octp.read_lammps_rdf(_lammps_rdf_file(tmp_path, "one"))
+    _, g, _ = octp.read_lammps_rdf(_lammps_rdf_file(tmp_path, "one"))
     assert np.allclose(g[:, 0], 0.5 * _g(R))
-    r, g, cn = octp.read_lammps_rdf(_lammps_rdf_file(tmp_path, "running"))
+    _, g, _ = octp.read_lammps_rdf(_lammps_rdf_file(tmp_path, "running"))
     assert np.allclose(g[:, 0], _g(R))
 
 
@@ -107,7 +106,7 @@ def test_gmx_rdf_coordination_from_density(tmp_path):
     with pytest.raises(ValueError, match="atoms="):
         pp.coord_number()            # OA is no group
     pp.coord_number(atoms={"OA": "A"})
-    r_peak, r_min, cn = _expected(R, g)
+    _, r_min, cn = _expected(R, g)
     for pair in ("A-A", "A-B"):     # N_A = N_B, so the same coordination number
         assert pp.results[f"Coord Number location {pair}/[m]"][0] == pytest.approx(r_min * 1e-10)
         assert pp.results[f"Coord Number value {pair}"][0] == pytest.approx(cn, rel=1e-6)

@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import h5py as h5
 import numpy as np
@@ -19,9 +18,6 @@ import pandas as pd
 from scipy.optimize import fsolve
 
 from octp_pp import _octp_pp as _core  # type: ignore[import-untyped]
-
-if TYPE_CHECKING:
-    from octp_pp import PP_OCTP  # ruff: ignore[unused-import]
 
 # ─── constants ────────────────────────────────────────────────────────────────
 

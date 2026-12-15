@@ -151,7 +151,8 @@ mixture.viscosity(min_time=t_char)                                 # the fit sta
 mixture.viscosity(min_time=20*si.PICO*si.SECOND)                   # override: one value for all runs
 ```
 
-A plain number raises `Missing units!`, a quantity of another dimension `Wrong units!`.
+A plain number raises a `TypeError` (`Missing units!`), and so does a quantity of another
+dimension (`Wrong units!`).
 `characteristic_time` returns a time quantity with one value per run, and every MSD fit
 (`viscosity`, `thermal_conductivity`, `soret`, `self_diffusivity`, `onsager_coeff`,
 `electrical_conductivity`) takes the start of its fit window as the required argument
@@ -194,7 +195,7 @@ become physical units ([LAMMPS units](https://docs.lammps.org/units.html): time
 `sqrt(4 pi epsilon_0 sigma epsilon)`), and the simulation is treated like any other:
 
 ```python
-argon = dict(sigma=3.405*si.ANGSTROM, epsilon=119.8*si.KELVIN, mass=39.948*si.GRAM/si.MOL)
+argon = {"sigma": 3.405*si.ANGSTROM, "epsilon": 119.8*si.KELVIN, "mass": 39.948*si.GRAM/si.MOL}
 mixture = octp.PP_OCTP("data", runs, groups=["ar"], units="lj", lj_scales=argon)
 octp.lj_unit_system(**argon)["time_s"]   # tau = 2.156e-12 s
 ```
