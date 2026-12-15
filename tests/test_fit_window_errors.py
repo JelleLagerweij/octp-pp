@@ -112,6 +112,24 @@ def test_min_time_is_one_value_or_one_per_run(tmp_path):
     assert np.all(later.figures["D_self A"].data[1].x >= 1200.0)
 
 
+def test_min_displacement_compares_the_mean_squared_displacement(tmp_path):
+    """MSD points whose MSD (6x the file value, MSD/6) is below min_displacement**2 are not fitted."""
+    import warnings
+    pp = _pp(tmp_path, plotting=True)
+    pp._show = lambda name: None
+    with pytest.raises(ValueError, match="Missing units"):
+        pp.self_diffusivity(min_time=0 * FS, min_displacement=np.sqrt(30.0) * 1e-10)
+    # MSD = 6 * SLOPE * t reaches 30 A^2 at 500 fs for A, and at 1000 fs for B (half the MSD).
+    # Compared with the file value instead, no point would remain: the fit would fail and be
+    # retried without the filter, with a warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pp.self_diffusivity(min_time=0 * FS, min_displacement=np.sqrt(30.0) * si.ANGSTROM)
+    assert pp.figures["D_self A"].data[1].x[0] >= 500.0
+    assert pp.figures["D_self B"].data[1].x[0] >= 1000.0
+    assert pp.results["Self diffusivity A/[m^2/s]"][0] == pytest.approx(SLOPE * 1e-5, rel=2e-3)
+
+
 def test_single_run_reports_the_fit_error(tmp_path):
     pp = _pp(tmp_path)
     pp.self_diffusivity(min_time=pp.characteristic_time(length_scale=L_NOISE))

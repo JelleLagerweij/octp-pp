@@ -1423,7 +1423,7 @@ class PP_OCTP:
     # ── transport properties ──────────────────────────────────────────────────
 
     def viscosity(self, min_time=None, msd_type: str = "all", plotting: bool = False,
-                  min_displacement: float = 0.0, print_per_run: bool = False) -> None:
+                  print_per_run: bool = False) -> None:
         """Compute viscosity (Pa·s) using specified MSD type.
 
         Args:
@@ -1436,10 +1436,6 @@ class PP_OCTP:
                      Jamali et al. 2019 https://doi.org/10.1021/acs.jcim.8b00939
                      all2 uses the method taken from:
                      Franco & Firoozabadi 2023 https://doi.org/10.1021/acs.jpcb.3c04994
-            min_displacement: Minimum root-MSD threshold in native file units for MSD filtering.
-                     MSD values below min_displacement^2 are ignored in the fitting procedure.
-                     If fitting fails with this value, it will retry with min_displacement=0.0.
-                     Default: 0.0 (no filtering).
             print_per_run : bool
                 Whether to print the viscosity for each run. Default is False.
 
@@ -1476,8 +1472,7 @@ class PP_OCTP:
             
             msd_data = np.array(data[msd_key])
             slope, slope_error, time_fit, fit = self.diff_calculator(
-                time, msd_data, min_displacement=min_displacement,
-                min_time=t_min[i] / file_units["time_s"], return_error=True)
+                time, msd_data, min_time=t_min[i] / file_units["time_s"], return_error=True)
             viscosity[i] = slope * conversion_factor
             viscosity_error[i] = abs(slope_error * conversion_factor)
 
@@ -1513,7 +1508,7 @@ class PP_OCTP:
         self._store(f"Viscosity {msd_type}/[Pa*s]", viscosity, viscosity_error)
 
     def thermal_conductivity(self, min_time=None, plotting: bool = False,
-                             min_displacement: float = 0.0, print_per_run: bool = False) -> None:
+                             print_per_run: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K)).
 
         Parameters
@@ -1526,11 +1521,6 @@ class PP_OCTP:
             ``min_time=20*si.PICO*si.SECOND``.  Required.
         plotting : bool
             Whether to generate plots. Default is False.
-        min_displacement : float
-            Minimum root-MSD threshold in native file units for MSD filtering.
-            MSD values below min_displacement^2 are ignored in the fitting procedure.
-            If fitting fails with this value, it will retry with min_displacement=0.0.
-            Default: 0.0 (no filtering).
         print_per_run : bool
             Whether to print the thermal conductivity for each run. Default is False.
         """
@@ -1550,8 +1540,7 @@ class PP_OCTP:
                                  / self._native_temperature(i, file_units) ** 2)
 
             slope, slope_error, time_fit, fit = self.diff_calculator(
-                time, msd_all, min_displacement=min_displacement,
-                min_time=t_min[i] / file_units["time_s"], return_error=True)
+                time, msd_all, min_time=t_min[i] / file_units["time_s"], return_error=True)
             thermal_conductivity[i] = slope * conversion_factor
             thermal_conductivity_error[i] = abs(slope_error * conversion_factor)
 
@@ -1588,7 +1577,6 @@ class PP_OCTP:
         self,
         min_time=None,
         convective: bool = False,
-        min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
@@ -1618,8 +1606,7 @@ class PP_OCTP:
                 time = np.array(data["Time"])
                 msd_iq = np.array(data[f"{prefix}{group}_q"])
                 slope, slope_error, time_fit, fit = self.diff_calculator(
-                    time, msd_iq, min_displacement=min_displacement,
-                    min_time=t_min[i] / file_units["time_s"], return_error=True,
+                    time, msd_iq, min_time=t_min[i] / file_units["time_s"], return_error=True,
                 )
                 factor = (1.0 if file_units["reduced"]
                           else file_units["temperature_k"]
@@ -1780,7 +1767,7 @@ class PP_OCTP:
         self,
         min_time=None,
         YH_correction: bool = False,
-        min_displacement: float = 0.0,
+        min_displacement=None,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
@@ -1804,10 +1791,11 @@ class PP_OCTP:
             ``min_time=20*si.PICO*si.SECOND``.  Required.
         YH_correction : bool
             Whether to apply the Yeh-Hummer correction. Default is False.
-        min_displacement : float
-            Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
-            If fitting fails with this value, it will retry with min_displacement=0.0.
-            Default is 0.0.
+        min_displacement : length quantity or None
+            Minimum root mean squared displacement, e.g. ``2*si.ANGSTROM`` (a plain number in
+            sigma for reduced lj units): MSD points whose MSD (6x the file value, as plotted)
+            is below ``min_displacement**2`` are not fitted.  If the fit fails, it is retried
+            without this filter (with a warning).  None (default): no filter.
         plotting : bool
             Whether to create plots. Default is False.
         print_per_run : bool
@@ -1843,7 +1831,7 @@ class PP_OCTP:
                 conversion_factor = file_units["diffusivity"]
                 slope, slope_error, time_fit, fit = self.diff_calculator(
                     time, mean_squared_displacement,
-                    min_displacement=min_displacement / file_units["length_m"],
+                    min_displacement=self._min_msd_root(min_displacement, file_units),
                     min_time=t_min[i] / file_units["time_s"], return_error=True)
                 self_diffusivity[i] = slope * conversion_factor + yh_correction[i]
                 fit_error[i] = np.hypot(slope_error * conversion_factor, yh_error[i])
@@ -1887,7 +1875,7 @@ class PP_OCTP:
     def onsager_coeff(
         self,
         min_time=None,
-        min_displacement: float = 0.0,
+        min_displacement=None,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
@@ -1901,10 +1889,11 @@ class PP_OCTP:
             the characteristic time, ``min_time=t_char`` with
             ``t_char = characteristic_time(...)``; another value overrides it, e.g.
             ``min_time=20*si.PICO*si.SECOND``.  Required.
-        min_displacement : float
-            Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
-            If fitting fails with this value, it will retry with min_displacement=0.0.
-            Default is 0.0.
+        min_displacement : length quantity or None
+            Minimum root mean squared displacement, e.g. ``2*si.ANGSTROM`` (a plain number in
+            sigma for reduced lj units): MSD points whose MSD (6x the file value, as plotted)
+            is below ``min_displacement**2`` are not fitted.  If the fit fails, it is retried
+            without this filter (with a warning).  None (default): no filter.
         plotting : bool
             Whether to create plots. Default is False.
         print_per_run : bool
@@ -1945,7 +1934,7 @@ class PP_OCTP:
                     conversion_factor = file_units["diffusivity"]
                     slope, slope_error, time_fit, fit = self.diff_calculator(
                         time, diffusivity_data,
-                        min_displacement=min_displacement / file_units["length_m"],
+                        min_displacement=self._min_msd_root(min_displacement, file_units),
                         min_time=t_min[k] / file_units["time_s"], return_error=True)
                     onsager_coefficient[k] = slope * conversion_factor
                     onsager_error[k] = abs(slope_error * conversion_factor)
@@ -2064,9 +2053,12 @@ class PP_OCTP:
         min_time: float = 0.0,
         return_error: bool = False,
     ) -> tuple:
-        """Fit MSD data to extract a transport coefficient.
+        """Fit MSD data to extract a transport coefficient (native units of the file).
 
-        Thin wrapper around the Rust implementation, which searches the log-log window
+        The low-level fit used by the MSD methods, on plain arrays in the native units of
+        an OCTP file, so ``min_displacement`` and ``min_time`` are plain numbers in these
+        units too (the MSD methods convert their quantities).  Thin wrapper around the Rust
+        implementation, which searches the log-log window
         with a slope closest to 1 (within ``max_error``) and fits a straight line to the
         MSD in that window.  If fitting fails with min_displacement > 0, it retries with
         min_displacement=0.0 and issues a warning.
@@ -2078,8 +2070,9 @@ class PP_OCTP:
         mean_squared_displacement : np.ndarray
             MSD values corresponding to time.
         min_displacement : float
-            Minimum root-MSD threshold, in the native length unit of the MSD.  MSD points
-            below min_displacement^2 are removed before the fit.  Default 0.0.
+            Root of the smallest fitted MSD value, in the native unit of the MSD array:
+            points with ``|MSD| < min_displacement**2`` are removed before the fit.
+            Default 0.0.
         min_time : float
             Points with ``time < min_time`` (native time unit) are removed before the fit.
             The MSD methods pass their ``min_time`` argument, converted to the native unit.
@@ -2102,7 +2095,8 @@ class PP_OCTP:
 
         # If it failed (NaN) and min_displacement > 0, retry with 0.0
         if np.isnan(diffusion_coefficient) and min_displacement > 0:
-            warnings.warn(f"Fitting failed with min_displacement={min_displacement}, retrying with min_displacement=0.0")
+            warnings.warn("The fit failed with the min_displacement filter (MSD values below "
+                          f"{min_displacement ** 2:.4g}, native units of the file); retrying without it.")
             diffusion_coefficient, slope_error, time_fit, fit = _core.diff_calculator(
                 time.tolist(), mean_squared_displacement.tolist(),
                 self.margin, self.min_window, self.max_window, self.max_error,
@@ -2167,6 +2161,17 @@ class PP_OCTP:
                              "value, or one per run (as characteristic_time() returns)")
         return values
 
+    def _min_msd_root(self, min_displacement, file_units: dict) -> float:
+        """Root of the smallest fitted file value of a diffusion or Onsager MSD (native length).
+
+        The files hold MSD/6 (``MSD_DIVISOR_ALL``), so ``MSD >= d**2`` is
+        ``file value >= (d / sqrt(6))**2``.
+        """
+        if min_displacement is None:
+            return 0.0
+        d = float(self._as_si(min_displacement, "length", "min_displacement"))
+        return d / file_units["length_m"] / np.sqrt(MSD_DIVISOR_ALL)
+
     def _native_temperature(self, i: int, file_units: dict) -> float:
         """Temperature of run *i* in the temperature unit of an OCTP file (K, epsilon/k_B)."""
         return self.temperature[i] / file_units["temperature_k"]
@@ -2208,7 +2213,6 @@ class PP_OCTP:
     def electrical_conductivity(
         self,
         min_time=None,
-        min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
@@ -2251,8 +2255,7 @@ class PP_OCTP:
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
             slope, slope_error, time_fit, fit = self.diff_calculator(
-                time, msd_all, min_displacement=min_displacement,
-                min_time=t_min[i] / file_units["time_s"], return_error=True,
+                time, msd_all, min_time=t_min[i] / file_units["time_s"], return_error=True,
             )
             volume_native = self.volume[i] / file_units["volume_m3"]
             factor = file_units["electrical_conductivity"] / (
