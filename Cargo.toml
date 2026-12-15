@@ -10,7 +10,8 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
 ndarray = "0.17.2"
-quantity = "0.16"
+# python: typed SI quantities (si-units objects) as arguments of the Python functions
+quantity = { version = "0.16", features = ["python"] }
 
 [dev-dependencies]
 approx = "0.7"

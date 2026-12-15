@@ -16,8 +16,9 @@ use quantity::{
     AMU, ANGSTROM, BAR, CALORIE, COULOMB, Charge, Diffusivity, Energy, GRAM, JOULE, KB,
     KELVIN, KILO, KILOGRAM, Length, MICRO, MOL, Mass, METER, NANO, NAV, PASCAL, PICO,
     Pressure, QE, SECOND, SIEMENS, Temperature, ThermalConductivity, Time, Viscosity, VOLT,
-    WATT, ATM, CENTI, FEMTO,
+    WATT, ATM, CENTI, EPSILON0, FEMTO,
 };
+use std::f64::consts::PI;
 
 /// SI value of one Bohr radius (CODATA 2018).
 const BOHR_M: f64 = 5.291_772_109_03e-11;
@@ -175,6 +176,29 @@ impl UnitSystem {
         Some(s)
     }
 
+    /// LAMMPS `lj` units with the SI value of sigma, epsilon and the mass of a particle.
+    ///
+    /// The reduced units become physical units (https://docs.lammps.org/units.html, with
+    /// m, sigma, epsilon and k_B set to 1): length sigma, energy epsilon, mass m, time
+    /// tau = sigma sqrt(m/epsilon), temperature epsilon/k_B, pressure epsilon/sigma^3 and
+    /// charge sqrt(4 pi epsilon_0 sigma epsilon).
+    pub fn lj_scaled(sigma: Length, epsilon: Energy, mass: Mass) -> Self {
+        let time: Time = sigma * (mass / epsilon).sqrt();
+        let charge: Charge = (4.0 * PI * EPSILON0 * sigma * epsilon).sqrt();
+        UnitSystem {
+            name: "lj",
+            reduced: false,
+            time,
+            length: sigma,
+            mass,
+            energy: epsilon,
+            temperature: epsilon / KB,
+            pressure: epsilon / (sigma * sigma * sigma),
+            charge,
+            labels: ["tau", "sigma", "m", "epsilon", "epsilon/sigma^3", "q"],
+        }
+    }
+
     /// m^2/s per native length^2/time (self-diffusivity, Onsager Lambda_ij).
     pub fn diffusivity(&self) -> f64 {
         if self.reduced {
@@ -281,6 +305,28 @@ pub fn unit_system(py: Python, name: &str) -> PyResult<Py<PyDict>> {
              electron, micro, nano, gromacs"
         ))
     })?;
+    unit_dict(py, &u)
+}
+
+/// Return the SI conversion factors of LAMMPS `lj` units for a given sigma, epsilon and
+/// particle mass (si-units quantities: a length, an energy per particle and a mass per
+/// particle), with the keys of :func:`unit_system`.
+#[pyfunction]
+pub fn lj_unit_system(py: Python, sigma: Length, epsilon: Energy, mass: Mass) -> PyResult<Py<PyDict>> {
+    let positive = [
+        sigma.convert_into(METER),
+        epsilon.convert_into(JOULE),
+        mass.convert_into(KILOGRAM),
+    ];
+    if positive.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
+        return Err(PyValueError::new_err(
+            "lj units need a positive, finite sigma, epsilon and mass",
+        ));
+    }
+    unit_dict(py, &UnitSystem::lj_scaled(sigma, epsilon, mass))
+}
+
+fn unit_dict(py: Python, u: &UnitSystem) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
     d.set_item("name", u.name)?;
     d.set_item("reduced", u.reduced)?;
@@ -360,5 +406,19 @@ mod tests {
         assert!(close(na.pressure.convert_into(PASCAL), 1e6, 1e-12));
         assert!(UnitSystem::from_name("lj").unwrap().reduced);
         assert!(UnitSystem::from_name("atom").is_none());
+    }
+
+    #[test]
+    fn lj_units_of_argon() {
+        // sigma = 3.405 A, epsilon/k_B = 119.8 K, m = 39.948 u
+        let u = UnitSystem::lj_scaled(3.405 * ANGSTROM, 119.8 * KELVIN * KB, 39.948 * AMU);
+        assert!(!u.reduced);
+        assert!(close(u.time.convert_into(SECOND), 2.1563e-12, 1e-4)); // sigma sqrt(m/epsilon)
+        assert!(close(u.temperature.convert_into(KELVIN), 119.8, 1e-12));
+        assert!(close(u.pressure.convert_into(PASCAL), 4.1899e7, 1e-4)); // epsilon/sigma^3
+        // q* = q / sqrt(4 pi epsilon_0 sigma epsilon)
+        let q = (4.0 * PI * 8.8541878188e-12 * 3.405e-10 * 119.8 * 1.380649e-23_f64).sqrt();
+        assert!(close(u.charge.convert_into(COULOMB), q, 1e-10));
+        assert!(close(u.diffusivity(), 3.405e-10_f64.powi(2) / 2.1563e-12, 1e-4));
     }
 }

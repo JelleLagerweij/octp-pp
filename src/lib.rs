@@ -1005,6 +1005,7 @@ fn molality_to_mole_fraction(molality: Vec<f64>, molecular_weight: f64) -> Vec<f
 fn _octp_pp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_octp_file, m)?)?;
     m.add_function(wrap_pyfunction!(units::unit_system, m)?)?;
+    m.add_function(wrap_pyfunction!(units::lj_unit_system, m)?)?;
     m.add_function(wrap_pyfunction!(units::read_unit_style, m)?)?;
     m.add_function(wrap_pyfunction!(parse_thermoprop, m)?)?;
     m.add_function(wrap_pyfunction!(parse_xvg, m)?)?;
