@@ -135,7 +135,9 @@ octp.unit_system("real")["viscosity"]   # 1.01325e-10 Pa*s per atm*fs
 
 The simulation unit system is chosen in this order: the OCTP 2.0 file headers, the
 `units` argument, the simulation log (the `units` command echoed in `log.lammps`, or a
-GROMACS `md.log`; see `filenames(log=...)`), and finally `real` with a warning.
+GROMACS `md.log`; see `filenames(log=...)`), and finally `real` with a warning. The thermo, volume and
+RDF files state no unit system and are read in this one. A `units` argument that contradicts the headers
+gives a warning, and runs with different unit systems in one analysis raise a `TypeError`.
 
 ### Inputs with a unit
 

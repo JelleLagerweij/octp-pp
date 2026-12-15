@@ -60,3 +60,16 @@ def test_bond_angles_take_angles(tmp_path):
     fig = pp.figures["bond angles"]
     assert fig.layout.xaxis.range == pytest.approx((90.0, 2.1 * 180.0 / np.pi))
     assert 0.0 < fig.data[0].y.max() < 0.5  # 5 degrees of smoothing spread the 1 degree peak
+
+
+def test_units_of_the_files_are_checked(tmp_path):
+    """The headers win over the units argument, and all runs must have the same unit system."""
+    pp = _pp(tmp_path / "argument", units="metal")
+    with pytest.warns(UserWarning, match="units='metal' differs from the OCTP file headers"):
+        pp.mandatory_properties()
+    assert pp.units_name == "real"
+    pp = _pp(tmp_path / "mixed", n_runs=2)
+    for path in (tmp_path / "mixed" / "run_2").iterdir():
+        path.write_text(path.read_text().replace("#UNITS: real", "#UNITS: metal"))
+    with pytest.raises(TypeError, match="Different units!.*'real'.*run_1.*'metal'.*run_2"):
+        pp.mandatory_properties()

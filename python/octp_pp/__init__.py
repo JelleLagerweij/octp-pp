@@ -371,8 +371,9 @@ class PP_OCTP:
     units:
         Unit system of the simulation: a LAMMPS ``units`` style (``lj``, ``real``,
         ``metal``, ``si``, ``cgs``, ``electron``, ``micro``, ``nano``) or ``gromacs``.
-        OCTP 2.0 files state their unit system in the header, which takes precedence;
-        ``units`` applies to the thermo, volume and RDF files.  If not given, it is read
+        OCTP 2.0 files state their unit system in the header, which takes precedence (with a
+        warning if ``units`` differs) and must be the same for all runs.  The thermo, volume
+        and RDF files are read in the same unit system.  Without a header and ``units`` it is read
         from the simulation log (``units`` command in ``log.lammps``, or a GROMACS
         ``md.log``), else ``real`` is assumed.  OCTP 1.x output is rejected with an
         :class:`OCTPFormatError` (use octp-pp 0.2.7 for it).
@@ -692,11 +693,22 @@ class PP_OCTP:
         2. the ``units`` argument,
         3. the simulation log (``units`` command in log.lammps, or a GROMACS md.log),
         4. ``real`` (OCTP 1.x default), with a warning.
+
+        The headers of all runs must agree (``TypeError``): the thermo, volume and RDF files
+        state no unit system and are read in this one.
         """
         # every OCTP MSD file must be OCTP 2.0 output (OCTP 1.x -> OCTPFormatError)
-        headers = [read_octp2_header(path) for i in range(len(self.f_file))
-                   for path in self._octp_files(i)]
-        from_header = header_unit_system(headers[0]) if headers else None
+        files = {}  # {unit system: the first file that states it}
+        for i in range(len(self.f_file)):
+            for path in self._octp_files(i):
+                name = header_unit_system(read_octp2_header(path))
+                if name:
+                    files.setdefault(name, path)
+        if len(files) > 1:
+            raise TypeError("Different units! The OCTP files must all have the same unit system, got "
+                            + ", ".join(f"'{name}' ({path})" for name, path in files.items())
+                            + ". Post-process these runs separately.")
+        from_header = next(iter(files), None)
         from_log = self._log_unit_system(0)
         if from_header and self.units_arg and from_header != self.units_arg:
             warnings.warn(f"units='{self.units_arg}' differs from the OCTP file headers "
