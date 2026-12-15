@@ -35,6 +35,7 @@ maturin develop --release  # release build (slow compile, fast runtime)
 ```python
 import octp_pp as octp
 import octp_pp.helpers as hf
+import si_units as si
 
 # Five parallel NVT runs stored under data/run_1 … data/run_5
 mixture = octp.PP_OCTP(
@@ -58,16 +59,20 @@ mixture.molality("SCN", "wat", hf.MOLECULAR_WEIGHTS["WAT"])
 mixture.coord_number(pairs=["wat-wat", "Na-wat", "OH-wat", "SCN-wat"])  # LAMMPS compute rdf order
 mixture.bond_angles(smoothing_width=5.0)  # Angular smoothing in degrees
 
-# 2. Self-diffusivity first: the time after which every MSD stays above the squared
-#    first-shell radius is the characteristic time; no fit starts before it.
-#    With YH_correction it also fits the viscosity (3.) for the Yeh-Hummer correction.
-mixture.self_diffusivity(solvent="wat", YH_correction=True)
+# 2. Time scale, without a fit: the time after which the MSD per molecule of every group
+#    stays above the squared length scale is the characteristic time (one per run).
+t_char = mixture.characteristic_time(solvent="wat")   # or length_scale=3*si.ANGSTROM for all groups
 
-# 4. The other transport properties (fits after the characteristic time)
-mixture.onsager_coeff()
+# 3. Viscosity, then the self-diffusivities: the Yeh-Hummer correction uses the viscosity.
+#    Every MSD fit starts at min_time (normally t_char; override it with, e.g., 20*si.PICO*si.SECOND).
+mixture.viscosity(min_time=t_char)
+mixture.self_diffusivity(min_time=t_char, YH_correction=True)
+
+# 4. The other transport properties
+mixture.onsager_coeff(min_time=t_char)
 
 # Conductivity: from the OCTP dipole MSD file (electricalconductivity.dat) ...
-mixture.electrical_conductivity()
+mixture.electrical_conductivity(min_time=t_char)
 # ... or from the Onsager coefficients / self-diffusivities
 mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="nernst-einstein")
 mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_charges=[1, -1, -1], method="direct")
@@ -75,7 +80,8 @@ mixture.electrical_conductivity_from_onsager(ion_names=["Na", "OH", "SCN"], ion_
 # BRW correction (requires experimental Excel file)
 octp.biassed_random_walk(mixture, "Experiments_total.xlsx")
 
-mixture.store()   # writes postprocessed.csv next to the data folder
+mixture.store()   # writes postprocessed.csv next to the data folder (names, a unit row, the values)
+table = octp.read_results("data/postprocessed.csv")   # table.attrs["units"]: the unit of every column
 ```
 
 ## OCTP 2.0 output files (LAMMPS `ordern/*` fixes and GROMACS)
@@ -130,10 +136,56 @@ The simulation unit system is chosen in this order: the OCTP 2.0 file headers, t
 `units` argument, the simulation log (the `units` command echoed in `log.lammps`, or a
 GROMACS `md.log`; see `filenames(log=...)`), and finally `real` with a warning.
 
+### Inputs with a unit
+
+Inputs with a dimension are [si-units](https://pypi.org/project/si-units/) quantities, as in
+FeOs: the value and its unit in one object, so that a number is never read in the wrong unit.
+
+```python
+import si_units as si
+
+t_char = mixture.characteristic_time(length_scale=3*si.ANGSTROM)   # or {"wat": 3*si.ANGSTROM, ...}
+t_char / (si.PICO*si.SECOND)                                       # one value per run, in ps
+mixture.viscosity(min_time=t_char)                                 # the fit starts at t_char
+mixture.viscosity(min_time=20*si.PICO*si.SECOND)                   # override: one value for all runs
+```
+
+A plain number raises `Missing units!`, a quantity of another dimension `Wrong units!`.
+`characteristic_time` returns a time quantity with one value per run, and every MSD fit
+(`viscosity`, `thermal_conductivity`, `soret`, `self_diffusivity`, `onsager_coeff`,
+`electrical_conductivity`) takes the start of its fit window as the required argument
+`min_time`. The result table stays in SI floats (see below). Some older inputs are still plain
+numbers: `dt` (native time unit), `filter_time` (ps), `check_successful` (ns) and
+`min_displacement` (m).
+
+### Output units
+
 Results are computed in SI. `output_units` (default `"si"`) selects the unit system of
 `store()` and `results_in()`; e.g. `mixture.store(output_units="metal")` writes
-`Viscosity shear/[bar*ps]`, `Self diffusivity wat/[Angstrom^2/ps]`, ... For `lj`
-simulations the results stay in reduced units (and are labelled as such).
+`Viscosity all` in `bar*ps`, `Self diffusivity wat` in `Angstrom^2/ps`, ...
+`store()` writes the names of the results in the first row and their units in the second
+(`unit`, with `-` for dimensionless results); `octp.read_results(path)` reads such a table
+(CSV or Excel), and older tables with the unit in the column title, into a DataFrame indexed
+by `Mean`, `std` and `# success`, with the units in `table.attrs["units"]`.
+
+### LAMMPS lj units
+
+Without more information an `lj` simulation stays in reduced units: inputs are plain numbers
+(in sigma and tau, e.g. `length_scale=1.0`, `min_time=t_char`), results are reduced numbers
+labelled in lj units, and every conversion to SI (a quantity as input, `output_units="si"`)
+raises an error. With the SI value of sigma, epsilon and the particle mass the reduced units
+become physical units ([LAMMPS units](https://docs.lammps.org/units.html): time
+`tau = sigma sqrt(m/epsilon)`, temperature `epsilon/k_B`, pressure `epsilon/sigma^3`, charge
+`sqrt(4 pi epsilon_0 sigma epsilon)`), and the simulation is treated like any other:
+
+```python
+argon = dict(sigma=3.405*si.ANGSTROM, epsilon=119.8*si.KELVIN, mass=39.948*si.GRAM/si.MOL)
+mixture = octp.PP_OCTP("data", runs, groups=["ar"], units="lj", lj_scales=argon)
+octp.lj_unit_system(**argon)["time_s"]   # tau = 2.156e-12 s
+```
+
+`epsilon` may be an energy per particle, per mole or a temperature (`epsilon/k_B`), `mass` the
+mass of a particle or the molar mass. `results_in("lj")` converts the SI results back to lj units.
 
 ## Physical-property helpers (`octp_pp.helpers`)
 
@@ -182,17 +234,18 @@ print(hf.DELTA_HOP)
 | `density()` | Density (kg/m³) from NPT run |
 | `molarity(group)` | Molarity (mol/L) |
 | `molality(group, solvent, MW_solvent)` | Molality (mol/kg) |
-| `viscosity(plotting)` | Shear + bulk viscosity (Pa·s) |
-| `thermal_conductivity(plotting)` | Thermal conductivity (W/m/K) |
-| `self_diffusivity(YH_correction, ...)` | Self-diffusion coefficients (m²/s) |
-| `onsager_coeff(box_size_check, ...)` | Onsager cross-coefficients (m²/s) |
+| `characteristic_time(length_scale, solvent, plotting)` | Characteristic time of every run from the self-diffusion MSDs (no fit); returns it as a time quantity, the `min_time` of the fits |
+| `viscosity(min_time, msd_type, plotting)` | Shear + bulk viscosity (Pa·s) |
+| `thermal_conductivity(min_time, plotting)` | Thermal conductivity (W/m/K) |
+| `self_diffusivity(min_time, YH_correction, ...)` | Self-diffusion coefficients (m²/s); the Yeh-Hummer correction uses the viscosity of `viscosity()`, which must run first |
+| `onsager_coeff(min_time, ...)` | Onsager cross-coefficients (m²/s) |
 | `coord_number(pairs, atoms, interpolate_spline, ...)` | First RDF peak, first-shell radius and coordination number from LAMMPS `compute rdf` or `gmx rdf` output |
 | `bond_angles(start, stop, smoothing_width)` | Bond-angle distribution with angular smoothing |
 | `read_thermoprop(property, ensemble, plotting, filter_time)` | Read thermo properties (LAMMPS fix ave/time or GROMACS .xvg) with time-based filtering |
 | `pressure / tot_energy / pot_energy(ensemble="nvt", ...)` | Mean pressure / total / potential energy of the NPT, NVT or NVE phase (e.g. NVE energy conservation) |
-| `electrical_conductivity(plotting, print_per_run)` | Electrical conductivity (S/m) from the OCTP dipole MSD file (`electricalconductivity.dat`) |
+| `electrical_conductivity(min_time, plotting, print_per_run)` | Electrical conductivity (S/m) from the OCTP dipole MSD file (`electricalconductivity.dat`) |
 | `electrical_conductivity_from_onsager(ion_names, ion_charges, method)` | Electrical conductivity (S/m) from Onsager coefficients ("direct") or self-diffusivities (Nernst-Einstein) |
-| `store(location, name, for_excel)` | Save `results` DataFrame to CSV / Excel |
+| `store(location, name, for_excel, output_units)` | Save the results to CSV / Excel: names, a unit row, then Mean, std and # success |
 
 All optional methods call `mandatory_properties()` automatically if it has not yet been run.
 
@@ -249,9 +302,9 @@ of B around A. Per pair, `results` holds `RDF peak location A-B/[m]`, `RDF peak 
 above `peak_min` (default g = 1), so noise before the first shell is not taken for it; a pair
 without one gives NaN. Check dilute pairs (ion-ion) by eye.
 
-`self_diffusivity(solvent="wat")` takes the first-shell radius of every group around the solvent
+`characteristic_time(solvent="wat")` takes the first-shell radius of every group around the solvent
 (`Coord Number location <group>-wat/[m]`) as its characteristic length; pass `length_scale=...` to
-set it by hand.
+set it by hand, e.g. `3*si.ANGSTROM` from the RDFs by eye.
 
 `interpolate_spline=n` (n > 1) interpolates g(r) with an Akima spline on a grid n times finer
 before the search (scale `neighbor_count` with it).
@@ -260,6 +313,8 @@ before the search (scale `neighbor_count` with it).
 
 | Function | Description |
 |---|---|
+| `read_results(path)` | Read a table of `store()` (CSV or Excel); the units in `table.attrs["units"]` |
+| `unit_system(name)` / `lj_unit_system(sigma, epsilon, mass)` | SI conversion factors of a unit system |
 | `biassed_random_walk(mixture, exp_file)` | BRW correction; writes back to `mixture.results` |
 | `read(datafile, export)` | Read OCTP MSD file → DataFrame |
 | `local_maximum_finder(data, start, n)` | First local maximum in g(r) |

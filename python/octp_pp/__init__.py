@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import scipy.constants as co
+import si_units as si
 import scipy.integrate as inter
 import uncertainties as unc
 from plotly.subplots import make_subplots
@@ -86,6 +87,72 @@ def unit_system(name: str) -> dict:
     return _UNIT_CACHE[key]
 
 
+def lj_unit_system(sigma, epsilon, mass) -> dict:
+    """SI conversion factors of LAMMPS ``lj`` units for a given sigma, epsilon and mass.
+
+    With m, sigma, epsilon and k_B set to 1 (https://docs.lammps.org/units.html) the reduced
+    units become physical units: length sigma, energy epsilon, mass m, time
+    ``tau = sigma sqrt(m/epsilon)``, temperature ``epsilon/k_B``, pressure
+    ``epsilon/sigma**3`` and charge ``sqrt(4 pi epsilon_0 sigma epsilon)``.  The arguments
+    are si-units quantities: ``sigma`` a length, ``epsilon`` an energy per particle, per mole
+    or as a temperature ``epsilon/k_B``, and ``mass`` the mass of a particle or the molar
+    mass, e.g. ``lj_unit_system(3.405*si.ANGSTROM, 119.8*si.KELVIN, 39.948*si.GRAM/si.MOL)``
+    for argon.  Returns the keys of :func:`unit_system`, with ``reduced`` False.
+    """
+    if isinstance(epsilon, si.SIObject) and epsilon.has_unit(si.KELVIN):
+        epsilon = epsilon * si.KB
+    elif isinstance(epsilon, si.SIObject) and epsilon.has_unit(si.JOULE / si.MOL):
+        epsilon = epsilon / si.NAV
+    if isinstance(mass, si.SIObject) and mass.has_unit(si.KILOGRAM / si.MOL):
+        mass = mass / si.NAV
+    return dict(_core.lj_unit_system(sigma, epsilon, mass))
+
+
+# Inputs with a dimension (si-units quantities): SI unit, unit key of a unit system, example
+_DIMENSIONS = {
+    "time": (si.SECOND, "time_s", "10*si.PICO*si.SECOND"),
+    "length": (si.METER, "length_m", "3*si.ANGSTROM"),
+}
+
+
+def _split_label(column: str) -> tuple[str, str]:
+    """``"Viscosity all/[Pa*s]"`` -> ``("Viscosity all", "Pa*s")``; no unit -> ``"-"``."""
+    name, sep, unit = column.rpartition("/[")
+    if not sep or not unit.endswith("]"):
+        return column, "-"
+    return name, unit[:-1]
+
+
+def read_results(path: str | Path) -> pd.DataFrame:
+    """Read a results table written by :meth:`PP_OCTP.store` (CSV or Excel).
+
+    The table holds a header row with the names of the results, a ``unit`` row with their
+    units (``-`` for dimensionless results) and the rows ``Mean``, ``std`` and ``# success``.
+    Returns the numbers as a DataFrame indexed by ``Legend`` (``Mean``, ``std``,
+    ``# success``) with the names as columns; ``table.attrs["units"]`` maps every column to
+    its unit, e.g. ``table.loc["Mean", "Viscosity all"]`` in
+    ``table.attrs["units"]["Viscosity all"]``.  Tables of older octp-pp versions, with the
+    unit in the column title (``Viscosity all/[Pa*s]``), are read as well.
+    """
+    path = Path(path)
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        raw = pd.read_excel(path, dtype=str, keep_default_na=False)
+    else:
+        raw = pd.read_csv(path, dtype=str, keep_default_na=False)
+    legend = raw.columns[0]
+    if len(raw) and raw.iloc[0, 0].strip().lower() == "unit":
+        units = {name: unit.strip() or "-" for name, unit in zip(raw.columns[1:], raw.iloc[0, 1:])}
+        raw = raw.iloc[1:]
+    else:  # older octp-pp: "name/[unit]" column titles
+        split = {column: _split_label(column) for column in raw.columns[1:]}
+        raw = raw.rename(columns={column: name for column, (name, _) in split.items()})
+        units = dict(split.values())
+    table = raw.set_index(legend).apply(pd.to_numeric, errors="coerce")
+    table.index.name = "Legend"
+    table.attrs["units"] = units
+    return table
+
+
 def parse_octp(path: str | Path) -> dict:
     """Columns of an OCTP output file: ``.dat`` (``#Time`` header line) or GROMACS-style
     ``.xvg`` (first column ``Time``, the others named by their ``@ sN legend``)."""
@@ -134,6 +201,10 @@ def _species_counts(meta: dict) -> dict:
 
 LEGACY_OCTP_PP_VERSION = "0.2.7"   # last octp-pp release for OCTP 1.x output
 SUPPORTED_OCTP_MAJOR = 2           # OCTP output format major version read by this octp-pp
+# OCTP divides the MSDs of the self-diffusivity and Onsager files (all directions) by 6, so that
+# their slope is the transport coefficient. The data and the fits keep this; the characteristic
+# time and the plots use the mean squared displacement itself, 6x the file value.
+MSD_DIVISOR_ALL = 6.0
 _PRERELEASE_WARNED: set[str] = set()
 
 
@@ -285,8 +356,16 @@ class PP_OCTP:
         ``md.log``), else ``real`` is assumed.  OCTP 1.x output is rejected with an
         :class:`OCTPFormatError` (use octp-pp 0.2.7 for it).
     output_units:
-        Unit system of :meth:`store` and :meth:`results_in`: ``si`` (default) or any
-        name accepted by ``units``.  Results are always computed in SI internally.
+        Unit system of :meth:`store` and :meth:`results_in`: ``si`` or any name accepted by
+        ``units``.  Default: ``si``, and ``lj`` for a simulation in reduced lj units.
+        Results are computed in SI internally (reduced units for lj without ``lj_scales``).
+    lj_scales:
+        Only for simulations in LAMMPS ``lj`` units: ``dict(sigma=..., epsilon=...,
+        mass=...)`` as si-units quantities (see :func:`lj_unit_system`).  The reduced units
+        then become physical units, with SI results and inputs as for the other unit
+        systems.  Without ``lj_scales`` an lj simulation stays in reduced units: inputs such
+        as ``length_scale`` and ``min_time`` are plain numbers (in sigma and tau), results
+        are reduced numbers, and every conversion to SI raises an error.
     plotting:
         When ``True`` every method that supports it will create and display
         an interactive Plotly figure.
@@ -308,14 +387,28 @@ class PP_OCTP:
         to agree with the scatter between runs.  The per-run values and fit errors are
         available from :meth:`per_run_results`.
 
+    Units
+    -----
+    Inputs with a dimension are si-units quantities (``import si_units as si``), as in
+    FeOs: ``length_scale=3*si.ANGSTROM``, ``min_time=10*si.PICO*si.SECOND``.  A plain number
+    raises ``Missing units!``, a quantity of another dimension ``Wrong units!``.  Only
+    reduced lj units (without ``lj_scales``) take plain numbers.  Results are SI floats with
+    the unit in the key (``Viscosity all/[Pa*s]``), and :meth:`store` writes the units in a
+    row of their own (read back with :func:`read_results`).
+
     Fitting order
     -------------
-    :meth:`self_diffusivity` must be called before any other MSD fit.  It sets the
-    characteristic time ``t_char`` of the system: the time after which the MSD of every
-    group stays above the squared characteristic length (the coordination-shell radius).
-    Shorter times are not diffusive and are removed from every fit (viscosity, Onsager
-    coefficients, conductivities, ...).  With ``YH_correction=True`` it fits the viscosity
-    after setting ``t_char`` and before correcting the self-diffusivities.
+    1. :meth:`coord_number` (optional): the RDFs, a guide for the characteristic length of
+       every group (the size of the cage of neighbors, e.g. the coordination-shell radius).
+    2. ``t_char = characteristic_time(length_scale=...)``: the characteristic time of every
+       run, from the self-diffusion MSDs without a fit: the time after which the MSD of
+       every group stays above the squared characteristic length.  Shorter times are not
+       diffusive.
+    3. :meth:`viscosity`, then :meth:`self_diffusivity` (its Yeh-Hummer correction uses the
+       viscosity), :meth:`onsager_coeff`, the conductivities, ... in any order.  Every MSD
+       fit takes the start of its fit window as the argument ``min_time``, normally
+       ``min_time=t_char``.  Another value overrides it, e.g. ``min_time=20*si.PICO*si.SECOND``
+       for all runs.
     """
 
     def __init__(
@@ -327,8 +420,9 @@ class PP_OCTP:
         plotting: bool = False,
         figures: dict | None = None,
         units: str | None = None,
-        output_units: str = "si",
+        output_units: str | None = None,
         error_propagation: bool = False,
+        lj_scales: dict | None = None,
     ) -> None:
         self.f_folder = Path(folder)
         self.f_runs = list(f_runs)
@@ -342,13 +436,17 @@ class PP_OCTP:
         if units is not None and units.strip().lower() not in UNIT_SYSTEMS:
             raise ValueError(f"Unknown units '{units}'; expected one of {UNIT_SYSTEMS}")
         self.units_arg = units.strip().lower() if units is not None else None
+        # LAMMPS lj units with the SI value of sigma, epsilon and the mass (physical units)
+        if lj_scales is not None and self.units_arg not in (None, "lj"):
+            raise ValueError(f"lj_scales applies to LAMMPS lj units only, not to units='{units}'")
+        self.lj_units = None if lj_scales is None else lj_unit_system(**lj_scales)
         self.units_name = self.units_arg or "real"   # resolved in mandatory_properties()
-        self.units = unit_system(self.units_name)
+        self.units = self._unit_system(self.units_name)
         self.units_source = "units argument" if units is not None else "default"
-        if output_units.strip().lower() not in ("si",) + UNIT_SYSTEMS:
+        if output_units is not None and output_units.strip().lower() not in ("si",) + UNIT_SYSTEMS:
             raise ValueError(f"Unknown output_units '{output_units}'; expected 'si' or one "
                              f"of {UNIT_SYSTEMS}")
-        self.output_units = output_units.strip().lower()
+        self.output_units = None if output_units is None else output_units.strip().lower()
 
         self.results = pd.DataFrame()
         self.results["Legend"] = ["Mean", "std", "# success"]
@@ -357,8 +455,12 @@ class PP_OCTP:
         self.error_propagation = bool(error_propagation)
         # per-run values and propagated fit errors of every fitted result, by result key
         self.per_run: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        # characteristic time per run (s, or tau for lj units), set by self_diffusivity()
-        self.t_char: np.ndarray | None = None
+        # characteristic time per run (a time quantity, or tau for reduced lj units), as
+        # returned by characteristic_time()
+        self.t_char = None
+        # shear viscosity per run (Pa*s, msd_type "all") and its fit error, set by viscosity()
+        self.visc: np.ndarray | None = None
+        self.visc_err: np.ndarray | None = None
 
         # Shared or private figure registry.  Pass the same dict to multiple
         # instances to accumulate traces across materials (mirrors matplotlib's
@@ -448,6 +550,7 @@ class PP_OCTP:
         self.f_runs = successful_runs
         self.f_file = [self.f_folder / run for run in self.f_runs]
         self.t_char = None  # per-run quantities belong to the old run list
+        self.visc = self.visc_err = None
         self.per_run = {}
 
     # ── mandatory properties ──────────────────────────────────────────────────
@@ -473,7 +576,8 @@ class PP_OCTP:
         for i in range(len(self.f_file)):
             data = self._parse_thermo(self._thermo_path(i, "nvt"))
             temperature_i = np.array(data["c_T"])
-            temperature[i] = float(np.mean(temperature_i))
+            # K (epsilon/k_B for lj units: 1 in reduced units, the SI value with lj_scales)
+            temperature[i] = float(np.mean(temperature_i)) * self.units["temperature_k"]
 
             if self.plotting or plotting:
                 plot_data = np.copy(temperature_i)
@@ -580,10 +684,48 @@ class PP_OCTP:
         self.units_name = name
         self.units_source = ("OCTP header" if from_header else "units argument"
                              if self.units_arg else "log file" if from_log else "default")
-        self.units = unit_system(name)
+        if self.lj_units is not None and name != "lj":
+            raise ValueError(f"lj_scales applies to LAMMPS lj units only; this simulation is "
+                             f"in '{name}' units ({self.units_source})")
+        self.units = self._unit_system(name)
         if self.units["reduced"]:
-            warnings.warn("LAMMPS lj (reduced) units: results are reported in reduced units, "
-                          "the SI unit labels of the result keys do not apply.")
+            warnings.warn("LAMMPS lj (reduced) units: inputs and results are reduced numbers "
+                          "(the SI labels of the result keys do not apply; results_in() and "
+                          "store() label them in lj units). Pass lj_scales=dict(sigma=..., "
+                          "epsilon=..., mass=...) to PP_OCTP for SI units.")
+
+    def _unit_system(self, name: str) -> dict:
+        """Unit system *name*; ``lj`` is the physical one of ``lj_scales`` if given."""
+        if name.strip().lower() == "lj" and self.lj_units is not None:
+            return self.lj_units
+        return unit_system(name)
+
+    def _as_si(self, value, dimension: str, name: str):
+        """SI value (float or array) of the input *name*, a si-units quantity of *dimension*.
+
+        Reduced lj units take plain numbers (in sigma, tau, ...) and refuse quantities;
+        physical units take quantities only (``Missing units!`` for a plain number).
+        """
+        unit, key, example = _DIMENSIONS[dimension]
+        if isinstance(value, si.SIObject):
+            if self.units["reduced"]:
+                raise ValueError(
+                    f"{name}={value}: LAMMPS lj (reduced) units take plain numbers (in "
+                    f"{self.units[key[:-2] + '_label']}). A quantity with units needs the SI "
+                    "value of sigma, epsilon and the mass: PP_OCTP(..., lj_scales=dict("
+                    "sigma=..., epsilon=..., mass=...))."
+                )
+            if not value.has_unit(unit):
+                raise ValueError(f"Wrong units! {name} must be a {dimension}, got {value}.")
+            return value / unit
+        if self.units["reduced"]:
+            return np.asarray(value, dtype=float) if np.ndim(value) else float(value)
+        raise ValueError(f"Missing units! {name} must be a {dimension} (si-units quantity, "
+                         f"e.g. {name}={example}), got {value!r}.")
+
+    def _from_si(self, value, dimension: str):
+        """A si-units quantity (a plain number for reduced lj units) of an SI value."""
+        return value if self.units["reduced"] else value * _DIMENSIONS[dimension][0]
 
     def _thermo_path(self, i: int, ensemble: str = "nvt") -> Path:
         """Thermo file of run *i*: explicit name, else ``<ensemble>_prod.xvg`` for GROMACS
@@ -648,7 +790,7 @@ class PP_OCTP:
 
     def _file_units(self, header: dict) -> dict:
         """Unit system of one OCTP file (its own header, else the resolved system)."""
-        return unit_system(header_unit_system(header) or self.units_name)
+        return self._unit_system(header_unit_system(header) or self.units_name)
 
     def _run_volume(self, i: int) -> float:
         """Box volume (m^3) of run *i*."""
@@ -659,7 +801,7 @@ class PP_OCTP:
             if "MEAN_VOLUME_NM3" in meta:
                 return float(meta["MEAN_VOLUME_NM3"].split()[0]) * 1e-27
             if "MEAN_VOLUME_SIGMA3" in meta:  # lj units
-                return float(meta["MEAN_VOLUME_SIGMA3"].split()[0])
+                return float(meta["MEAN_VOLUME_SIGMA3"].split()[0]) * self.units["volume_m3"]
         raise FileNotFoundError(
             f"No volume file ({self.f_file[i] / self.f_V}) and no #MEAN_VOLUME_NM3 header "
             f"in the OCTP files of {self.f_file[i]}"
@@ -1280,10 +1422,14 @@ class PP_OCTP:
 
     # ── transport properties ──────────────────────────────────────────────────
 
-    def viscosity(self, plotting: bool = False, msd_type: str = "all", min_displacement: float = 0.0, print_per_run: bool = False) -> None:
+    def viscosity(self, min_time=None, msd_type: str = "all", plotting: bool = False,
+                  min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute viscosity (Pa·s) using specified MSD type.
-        
+
         Args:
+            min_time: Start of the fit window, a time quantity (one value, or one per run
+                     as returned by :meth:`characteristic_time`); plain numbers in tau for
+                     reduced lj units.  Normally ``min_time=t_char``.  Required.
             plotting: Whether to generate plots
             msd_type: Type of MSD to use. Options: xx, yy, zz, xy, xz, yz, off, all, all2, bulkvisc
                      Default: 'all', which uses a traceless pressure tensor as in:
@@ -1301,7 +1447,7 @@ class PP_OCTP:
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
-        self._require_t_char()
+        t_min = self._fit_start(min_time)
 
         valid_msd_types = {"xx", "yy", "zz", "xy", "xz", "yz", "off", "all", "all2", "bulkvisc"}
         if msd_type not in valid_msd_types:
@@ -1322,7 +1468,7 @@ class PP_OCTP:
             # already applies the SI prefactor (slope/T in Pa*s)
             file_units = self._file_units(read_octp2_header(self._octp(i, self.f_visc)))
             conversion_factor = (1.0 if file_units["name"] == "gromacs"
-                                 else file_units["viscosity"]) / self.temperature[i]
+                                 else file_units["viscosity"]) / self._native_temperature(i, file_units)
 
             msd_key = msd_type
             if not msd_key.startswith("MSD_"):
@@ -1331,7 +1477,7 @@ class PP_OCTP:
             msd_data = np.array(data[msd_key])
             slope, slope_error, time_fit, fit = self.diff_calculator(
                 time, msd_data, min_displacement=min_displacement,
-                min_time=self._min_time(i, file_units), return_error=True)
+                min_time=t_min[i] / file_units["time_s"], return_error=True)
             viscosity[i] = slope * conversion_factor
             viscosity_error[i] = abs(slope_error * conversion_factor)
 
@@ -1366,11 +1512,18 @@ class PP_OCTP:
             self.visc_err = viscosity_error
         self._store(f"Viscosity {msd_type}/[Pa*s]", viscosity, viscosity_error)
 
-    def thermal_conductivity(self, plotting: bool = False, min_displacement: float = 0.0, print_per_run: bool = False) -> None:
+    def thermal_conductivity(self, min_time=None, plotting: bool = False,
+                             min_displacement: float = 0.0, print_per_run: bool = False) -> None:
         """Compute thermal conductivity (W/(m·K)).
-        
+
         Parameters
         ----------
+        min_time : time quantity, one value or one per run (plain numbers in tau for reduced
+            lj units)
+            Start of the fit window: MSD points at shorter times are not fitted.  Normally
+            the characteristic time, ``min_time=t_char`` with
+            ``t_char = characteristic_time(...)``; another value overrides it, e.g.
+            ``min_time=20*si.PICO*si.SECOND``.  Required.
         plotting : bool
             Whether to generate plots. Default is False.
         min_displacement : float
@@ -1384,7 +1537,7 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        self._require_t_char()
+        t_min = self._fit_start(min_time)
         thermal_conductivity = np.zeros(len(self.f_file))
         thermal_conductivity_error = np.zeros(len(self.f_file))
 
@@ -1393,11 +1546,12 @@ class PP_OCTP:
             time = np.array(data["Time"])
             msd_all = np.array(data["MSD_all"])
             file_units = self._file_units(read_octp2_header(self._octp(i, self.f_conT)))
-            conversion_factor = file_units["thermal_conductivity"] / (self.temperature[i] ** 2)
+            conversion_factor = (file_units["thermal_conductivity"]
+                                 / self._native_temperature(i, file_units) ** 2)
 
             slope, slope_error, time_fit, fit = self.diff_calculator(
                 time, msd_all, min_displacement=min_displacement,
-                min_time=self._min_time(i, file_units), return_error=True)
+                min_time=t_min[i] / file_units["time_s"], return_error=True)
             thermal_conductivity[i] = slope * conversion_factor
             thermal_conductivity_error[i] = abs(slope_error * conversion_factor)
 
@@ -1432,16 +1586,27 @@ class PP_OCTP:
 
     def soret(
         self,
+        min_time=None,
         convective: bool = False,
         min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
-        """Compute unprimed heat-mass Onsager coefficients L_iq (K/(m·s)) from ``soret.dat``."""
+        """Compute unprimed heat-mass Onsager coefficients L_iq (K/(m·s)) from ``soret.dat``.
+
+        Parameters
+        ----------
+        min_time : time quantity, one value or one per run (plain numbers in tau for reduced
+            lj units)
+            Start of the fit window: MSD points at shorter times are not fitted.  Normally
+            the characteristic time, ``min_time=t_char`` with
+            ``t_char = characteristic_time(...)``; another value overrides it, e.g.
+            ``min_time=20*si.PICO*si.SECOND``.  Required.
+        """
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        self._require_t_char()
+        t_min = self._fit_start(min_time)
         prefix = "MSDconvect__" if convective else "MSD__"
         for group in self.groups:
             l_iq = np.zeros(len(self.f_file))
@@ -1454,10 +1619,11 @@ class PP_OCTP:
                 msd_iq = np.array(data[f"{prefix}{group}_q"])
                 slope, slope_error, time_fit, fit = self.diff_calculator(
                     time, msd_iq, min_displacement=min_displacement,
-                    min_time=self._min_time(i, file_units), return_error=True,
+                    min_time=t_min[i] / file_units["time_s"], return_error=True,
                 )
                 factor = (1.0 if file_units["reduced"]
-                          else 1.0 / (file_units["length_m"] * file_units["time_s"]))
+                          else file_units["temperature_k"]
+                          / (file_units["length_m"] * file_units["time_s"]))
                 l_iq[i] = slope * factor
                 l_iq_error[i] = abs(slope_error * factor)
 
@@ -1489,31 +1655,153 @@ class PP_OCTP:
 
             self._store(f"Soret L_{group}q/[K/(m*s)]", l_iq, l_iq_error)
 
+    def characteristic_time(
+        self,
+        length_scale=None,
+        solvent: str | None = None,
+        plotting: bool = False,
+    ):
+        """Characteristic time ``t_char`` of the system, from the self-diffusion MSDs (no fit).
+
+        Every transport coefficient is the long-time slope of a mean squared displacement
+        (MSD).  At short times a molecule moves ballistically and then rattles in the cage of
+        its neighbors: its MSD is not linear in time yet, and a fit there biases the slope.  A
+        molecule has left its cage once its MSD exceeds ``L**2``, with ``L`` the size of the
+        cage, estimated from the RDFs of the groups to the solvent (e.g. the coordination-shell
+        radius of :meth:`coord_number`).  In other systems the geometry sets ``L``: for
+        diffusion in a porous medium, for example, ``L**2`` is the squared pore radius.
+
+        1. For every group and run, find the time after which the diffusion MSD per particle
+           (6x the value of the OCTP self-diffusivity file, which holds MSD/6) stays above
+           ``L**2``.
+        2. ``t_char`` of a run is the largest of these times over the groups (the slowest
+           group).
+
+        Pass ``t_char`` as ``min_time`` to every MSD fit (viscosity, self-diffusivity,
+        Onsager coefficients, conductivities, ...), so that none of them uses points at
+        ``t < t_char``.  Stores ``Characteristic length <group>/[m]`` and
+        ``Characteristic time/[s]``, and ``self.t_char``.
+
+        Parameters
+        ----------
+        length_scale : length quantity, dict or None
+            Characteristic length ``L``: one value for all groups, or a dict ``{group: L}``,
+            e.g. ``3*si.ANGSTROM`` from the RDFs by eye, or the pore radius in a porous
+            medium (plain numbers in sigma for reduced lj units).  ``None`` (default) takes
+            the coordination-shell radii (first RDF minimum) found by :meth:`coord_number`,
+            which must have run.
+        solvent : str or None
+            Solvent of the :meth:`coord_number` results to use when ``length_scale`` is
+            None and coordination numbers around several solvents were computed.
+        plotting : bool
+            Plot the MSD per molecule of every group (mean of the runs) with ``L**2`` and
+            ``t_char``.  Default False.
+
+        Returns
+        -------
+        t_char : time quantity with one value per run (plain numbers in tau for reduced lj
+            units), e.g. ``t_char / (si.PICO*si.SECOND)`` in ps.
+        """
+        if not self.mandatory_ran:
+            self.mandatory_properties()
+
+        lengths = self._characteristic_lengths(length_scale, solvent)
+        msd_runs = self._self_msds()
+        n_runs = len(msd_runs)
+
+        # The OCTP files hold MSD/6 (slope = D), so the mean squared displacement is 6x the
+        # file value (MSD_DIVISOR_ALL).
+        t_char = np.zeros(n_runs)
+        for i, (time, msds, file_units) in enumerate(msd_runs):
+            time_si = 1.0 if file_units["reduced"] else file_units["time_s"]
+            length_si = 1.0 if file_units["reduced"] else file_units["length_m"]
+            for group, msd in msds.items():
+                below = np.flatnonzero(MSD_DIVISOR_ALL * msd < (lengths[group] / length_si) ** 2)
+                if below.size and below[-1] == len(msd) - 1:
+                    raise ValueError(
+                        f"The MSD of group '{group}' in run {self.f_runs[i]} ends below the "
+                        f"squared characteristic length ({lengths[group]:.4e})^2: the run is "
+                        "too short to reach the diffusive regime, or the length is too large."
+                    )
+                crossing = time[below[-1] + 1] if below.size else time[0]
+                t_char[i] = max(t_char[i], crossing * time_si)
+        self.t_char = self._from_si(t_char, "time")
+        self.characteristic_length = lengths
+        for group in self.groups:
+            self.results[f"Characteristic length {group}/[m]"] = [lengths[group], 0.0, n_runs]
+        self.results["Characteristic time/[s]"] = self.repacking_results(t_char)
+
+        if self.plotting or plotting:
+            name = "Characteristic time"
+            self.figures[name] = go.Figure()
+            fig = self.figures[name]
+            file_units = msd_runs[0][2]
+            time_si = 1.0 if file_units["reduced"] else file_units["time_s"]
+            length_si = 1.0 if file_units["reduced"] else file_units["length_m"]
+            n = min(len(time) for time, _, _ in msd_runs)
+            time = msd_runs[0][0][:n]
+            for j, group in enumerate(self.groups):
+                msd = MSD_DIVISOR_ALL * np.mean([msds[group][:n] for _, msds, _ in msd_runs], axis=0)
+                fig.add_trace(go.Scatter(x=time, y=msd, mode="lines", name=f"MSD {group}",
+                                         line={"color": _color(j)}))
+            for length in dict.fromkeys(lengths.values()):   # one line per distinct length
+                members = [j for j, g in enumerate(self.groups) if lengths[g] == length]
+                fig.add_hline(y=(length / length_si) ** 2,
+                              line={"color": _color(members[0]) if len(members) == 1 else "gray", "dash": "dash"},
+                              annotation_text="L² " + ", ".join(self.groups[j] for j in members),
+                              annotation_position="top left")
+            fig.add_vline(x=float(np.mean(t_char)) / time_si, line={"color": "black", "dash": "dot"},
+                          annotation_text="t_char", annotation_position="bottom right")
+            fig.update_layout(
+                title="Characteristic time: MSD per molecule (mean of the runs), L² and t_char",
+                xaxis_title=f"time ({self.units['time_label']})",
+                yaxis_title=f"MSD per molecule ({self.units['length_label']}^2)",
+                xaxis_type="log", yaxis_type="log",
+            )
+            self._show(name)
+        return self.t_char
+
+    def _self_msds(self) -> list[tuple[np.ndarray, dict, dict]]:
+        """Per run: time, ``{group: MSD per molecule / 6}`` (file units) and the file units."""
+        msd_runs = []
+        for i in range(len(self.f_file)):
+            data = parse_octp(self._octp(i, self.f_Ds))
+            header = read_octp2_header(self._octp(i, self.f_Ds))
+            # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
+            per_molecule = header["meta"].get("MSD_DIVIDED_BY") == "N_i"
+            msds = {
+                group: np.array(data[f"MSD__{group}"]) / (1.0 if per_molecule else self.N_per_group[j])
+                for j, group in enumerate(self.groups)
+            }
+            msd_runs.append((np.array(data["Time"]), msds, self._file_units(header)))
+        return msd_runs
+
     def self_diffusivity(
         self,
+        min_time=None,
         YH_correction: bool = False,
         min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
-        length_scale: float | dict | None = None,
-        solvent: str | None = None,
     ) -> None:
         """Compute self-diffusion coefficients (m²/s) for every group.
 
-        Must be called before every other MSD fit, because it sets the characteristic time
-        ``t_char`` of the system:
+        The MSDs are fitted from ``min_time`` on, normally the characteristic time
+        ``t_char`` of :meth:`characteristic_time`.
 
-        1. For every group and run, find the time after which the per-molecule mean squared
-           displacement (6x the OCTP file value, which is MSD/6) stays above ``L**2``, with
-           ``L`` the characteristic length of the group (its coordination-shell radius).
-           Below that time the motion is not diffusive yet.
-        2. ``t_char`` of a run is the largest of these times over the groups.  No fit of
-           this or any later method uses MSD points at ``t < t_char``.
-        3. With ``YH_correction`` the viscosity is fitted (from ``t_char`` on) before the
-           self-diffusivities are corrected.
+        With ``YH_correction`` the Yeh-Hummer finite-size correction
+        ``xi k_B T / (6 pi eta L_box)`` (``xi = 2.837297``) is added, with the shear viscosity
+        ``eta`` of the last :meth:`viscosity` call with ``msd_type="all"``, which must have
+        run first.
 
         Parameters
         ----------
+        min_time : time quantity, one value or one per run (plain numbers in tau for reduced
+            lj units)
+            Start of the fit window: MSD points at shorter times are not fitted.  Normally
+            the characteristic time, ``min_time=t_char`` with
+            ``t_char = characteristic_time(...)``; another value overrides it, e.g.
+            ``min_time=20*si.PICO*si.SECOND``.  Required.
         YH_correction : bool
             Whether to apply the Yeh-Hummer correction. Default is False.
         min_displacement : float
@@ -1524,64 +1812,26 @@ class PP_OCTP:
             Whether to create plots. Default is False.
         print_per_run : bool
             Whether to print the self-diffusivity for each run. Default is False.
-        length_scale : float, dict or None
-            Characteristic length ``L`` in m (sigma for lj units): one value for all groups,
-            or a dict ``{group: L}``.  ``None`` (default) takes the coordination-shell
-            radii (first RDF minimum) found by :meth:`coord_number`, which must have run.
-        solvent : str or None
-            Solvent of the :meth:`coord_number` results to use when ``length_scale`` is
-            None and coordination numbers around several solvents were computed.
         """
         if not self.mandatory_ran:
             self.mandatory_properties()
+        t_min = self._fit_start(min_time)
 
-        lengths = self._characteristic_lengths(length_scale, solvent)
-        n_runs = len(self.f_file)
+        msd_runs = self._self_msds()
+        n_runs = len(msd_runs)
 
-        # per-molecule MSDs (native units) of every run and group
-        msd_runs = []
-        for i in range(n_runs):
-            data = parse_octp(self._octp(i, self.f_Ds))
-            header = read_octp2_header(self._octp(i, self.f_Ds))
-            file_units = self._file_units(header)
-            # OCTP 2.0 MSDs are per molecule (#MSD_DIVIDED_BY: N_i)
-            per_molecule = header["meta"].get("MSD_DIVIDED_BY") == "N_i"
-            msds = {
-                group: np.array(data[f"MSD__{group}"]) / (1.0 if per_molecule else self.N_per_group[j])
-                for j, group in enumerate(self.groups)
-            }
-            msd_runs.append((np.array(data["Time"]), msds, file_units))
-
-        # 1-2. characteristic time per run: MSD of every group above L^2 from then on.
-        # The OCTP files hold MSD/6 (slope = D), so the mean squared displacement is 6x the
-        # file value.
-        t_char = np.zeros(n_runs)
-        for i, (time, msds, file_units) in enumerate(msd_runs):
-            time_si = 1.0 if file_units["reduced"] else file_units["time_s"]
-            length_si = 1.0 if file_units["reduced"] else file_units["length_m"]
-            for group, msd in msds.items():
-                below = np.flatnonzero(6.0 * msd < (lengths[group] / length_si) ** 2)
-                if below.size and below[-1] == len(msd) - 1:
-                    raise ValueError(
-                        f"The MSD of group '{group}' in run {self.f_runs[i]} ends below the "
-                        f"squared characteristic length ({lengths[group]:.4e})^2: the run is "
-                        "too short to reach the diffusive regime, or the length is too large."
-                    )
-                crossing = time[below[-1] + 1] if below.size else time[0]
-                t_char[i] = max(t_char[i], crossing * time_si)
-        self.t_char = t_char
-        self.characteristic_length = lengths
-        for group in self.groups:
-            self.results[f"Characteristic length {group}/[m]"] = [lengths[group], 0.0, n_runs]
-        self.results["Characteristic time/[s]"] = self.repacking_results(t_char)
-
-        # 3. viscosity for the Yeh-Hummer correction, fitted from t_char on
+        # Yeh-Hummer correction with the viscosity of viscosity()
         yh_correction = np.zeros(n_runs)
         yh_error = np.zeros(n_runs)
         if YH_correction:
-            self.viscosity()
+            if self.visc is None:
+                raise RuntimeError(
+                    "YH_correction needs the shear viscosity: run viscosity(min_time=..., "
+                    "msd_type='all') first."
+                )
             xi = 2.837297
-            yh_correction = xi * co.k * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
+            k_b = 1.0 if self.units["reduced"] else co.k
+            yh_correction = xi * k_b * self.temperature / (6.0 * np.pi * self.visc * self.box_length)
             yh_error = np.abs(yh_correction * self.visc_err / self.visc)
 
         for j, group in enumerate(self.groups):
@@ -1594,7 +1844,7 @@ class PP_OCTP:
                 slope, slope_error, time_fit, fit = self.diff_calculator(
                     time, mean_squared_displacement,
                     min_displacement=min_displacement / file_units["length_m"],
-                    min_time=self._min_time(i, file_units), return_error=True)
+                    min_time=t_min[i] / file_units["time_s"], return_error=True)
                 self_diffusivity[i] = slope * conversion_factor + yh_correction[i]
                 fit_error[i] = np.hypot(slope_error * conversion_factor, yh_error[i])
 
@@ -1604,13 +1854,13 @@ class PP_OCTP:
                 if self.plotting or plotting:
                     fig_name = f"D_self {group}"
                     fig = self._get_fig(fig_name)
-                    fig.add_trace(go.Scatter(
-                        x=time, y=mean_squared_displacement,
+                    fig.add_trace(go.Scatter(  # the MSD per molecule: 6x the file value (MSD/6)
+                        x=time, y=MSD_DIVISOR_ALL * mean_squared_displacement,
                         mode="markers", name=self.f_runs[i],
                         marker={"color": _color(i), "size": 4},
                     ))
                     fig.add_trace(go.Scatter(
-                        x=time_fit, y=fit,
+                        x=time_fit, y=MSD_DIVISOR_ALL * fit,
                         mode="lines", showlegend=False,
                         line={"color": _color(i), "dash": "dot"},
                     ))
@@ -1621,7 +1871,7 @@ class PP_OCTP:
                 fig.update_layout(
                     title=fig_name,
                     xaxis_title=f"time ({self.units['time_label']})",
-                    yaxis_title=f"msd {group} ({self.units['length_label']}^2)",
+                    yaxis_title=f"MSD per molecule {group} ({self.units['length_label']}^2)",
                     xaxis_type="log",
                     yaxis_type="log",
                 )
@@ -1636,14 +1886,21 @@ class PP_OCTP:
 
     def onsager_coeff(
         self,
+        min_time=None,
         min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
     ) -> None:
         """Compute Onsager coefficients (m²/s) for all group pairs.
-        
+
         Parameters
         ----------
+        min_time : time quantity, one value or one per run (plain numbers in tau for reduced
+            lj units)
+            Start of the fit window: MSD points at shorter times are not fitted.  Normally
+            the characteristic time, ``min_time=t_char`` with
+            ``t_char = characteristic_time(...)``; another value overrides it, e.g.
+            ``min_time=20*si.PICO*si.SECOND``.  Required.
         min_displacement : float
             Minimum displacement threshold (in meters) for MSD filtering in the fitting procedure.
             If fitting fails with this value, it will retry with min_displacement=0.0.
@@ -1656,7 +1913,7 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        self._require_t_char()
+        t_min = self._fit_start(min_time)
         total_particle_count = self.N_tot
 
         for i, group1 in enumerate(self.groups):
@@ -1689,7 +1946,7 @@ class PP_OCTP:
                     slope, slope_error, time_fit, fit = self.diff_calculator(
                         time, diffusivity_data,
                         min_displacement=min_displacement / file_units["length_m"],
-                        min_time=self._min_time(k, file_units), return_error=True)
+                        min_time=t_min[k] / file_units["time_s"], return_error=True)
                     onsager_coefficient[k] = slope * conversion_factor
                     onsager_error[k] = abs(slope_error * conversion_factor)
 
@@ -1699,13 +1956,13 @@ class PP_OCTP:
                     if self.plotting or plotting:
                         fig_name = f"D_Onsag {group1} {group2}"
                         fig = self._get_fig(fig_name)
-                        fig.add_trace(go.Scatter(
-                            x=time, y=np.abs(diffusivity_data),
+                        fig.add_trace(go.Scatter(  # 6x the file value (MSD/(6 N_total))
+                            x=time, y=MSD_DIVISOR_ALL * np.abs(diffusivity_data),
                             mode="markers", name=self.f_runs[k],
                             marker={"color": _color(k), "size": 4},
                         ))
                         fig.add_trace(go.Scatter(
-                            x=time_fit, y=fit,
+                            x=time_fit, y=MSD_DIVISOR_ALL * np.abs(fit),
                             mode="lines", showlegend=False,
                             line={"color": _color(k), "dash": "dot"},
                         ))
@@ -1716,7 +1973,7 @@ class PP_OCTP:
                     fig.update_layout(
                         title=fig_name,
                         xaxis_title=f"time ({self.units['time_label']})",
-                        yaxis_title=f"msd {group1} {group2} ({self.units['length_label']}^2)",
+                        yaxis_title=f"|MSD {group1} {group2}| / N_total ({self.units['length_label']}^2)",
                         xaxis_type="log",
                         yaxis_type="log",
                     )
@@ -1731,19 +1988,23 @@ class PP_OCTP:
 
         ``si`` returns the internal SI results.  Any other unit system relabels and
         rescales every ``name/[SI unit]`` column (mean and std); dimensionless and
-        concentration columns are unchanged.  ``lj`` output is only possible for
-        simulations in lj units (and lj simulations can only be reported in lj).
+        concentration columns are unchanged.  The default is ``si``, and ``lj`` for reduced
+        lj units.  Reduced lj results have no SI value: any other unit system raises an
+        error (unless ``lj_scales`` was given), and ``lj`` output needs a simulation in lj
+        units.
         """
-        target = (output_units or self.output_units).strip().lower()
         sim_reduced = bool(self.units["reduced"])
-        if target == "si":
-            if not sim_reduced:
-                return self.results.copy()
-            target = "lj"  # reduced results carry no SI meaning
-        u = unit_system(target)
+        target = output_units or self.output_units or ("lj" if sim_reduced else "si")
+        target = target.strip().lower()
+        if target == "si" and not sim_reduced:
+            return self.results.copy()
+        u = self._unit_system(target) if target != "si" else unit_system("si")
+        if sim_reduced and target != "lj":
+            raise ValueError(f"Results in reduced lj units cannot be converted to '{target}': "
+                             "pass lj_scales=dict(sigma=..., epsilon=..., mass=...) to PP_OCTP "
+                             "for physical units.")
         if u["reduced"] != sim_reduced:
-            raise ValueError("lj (reduced) output requires a simulation in lj units, and an "
-                             "lj simulation can only be reported in lj units.")
+            raise ValueError("lj output needs a simulation in lj units (or lj_scales).")
         labels = {k[:-6]: v for k, v in u.items() if k.endswith("_label")}
         out = pd.DataFrame({"Legend": self.results["Legend"]})
         for col in self.results.columns:
@@ -1752,7 +2013,10 @@ class PP_OCTP:
             values = list(self.results[col])
             name, sep, unit = col.rpartition("/[")
             unit = unit.rstrip("]")
-            if sep and unit == "K" and u["reduced"]:
+            if sep and unit == "K" and u["name"] == "lj":
+                factor = 1.0 if u["reduced"] else u["temperature_k"]
+                values[0] = values[0] / factor
+                values[1] = values[1] / factor
                 col = f"{name}/[epsilon/k_B]"
             elif sep and unit in _SI_LABELS:
                 key, template = _SI_LABELS[unit]
@@ -1770,14 +2034,23 @@ class PP_OCTP:
         for_excel: bool = False,
         output_units: str | None = None,
     ) -> None:
-        """Save the results to CSV (default) or Excel in *output_units* (default: SI)."""
+        """Save the results to CSV (default) or Excel in *output_units* (see :meth:`results_in`).
+
+        The first row holds the names of the results, the second row (``unit``) their units
+        (``-`` for dimensionless results), followed by the rows ``Mean``, ``std`` and
+        ``# success``.  :func:`read_results` reads the table back with its units.
+        """
         if location is None:
             location = self.f_folder
         else:
             location = Path(location)
         table = self.results_in(output_units)
+        split = [_split_label(column) for column in table.columns[1:]]
+        table.columns = ["Legend", *(name for name, _ in split)]
+        unit_row = pd.DataFrame([["unit", *(unit for _, unit in split)]], columns=table.columns)
+        table = pd.concat([unit_row, table], ignore_index=True)
         if for_excel:
-            table.to_excel(str(location / f"{name}.xlsx"))
+            table.to_excel(str(location / f"{name}.xlsx"), index=False)
         else:
             table.to_csv(str(location / f"{name}.csv"), index=False)
 
@@ -1809,7 +2082,7 @@ class PP_OCTP:
             below min_displacement^2 are removed before the fit.  Default 0.0.
         min_time : float
             Points with ``time < min_time`` (native time unit) are removed before the fit.
-            The MSD methods pass the characteristic time set by :meth:`self_diffusivity`.
+            The MSD methods pass their ``min_time`` argument, converted to the native unit.
             Default 0.0.
         return_error : bool
             Also return the standard error of the fitted slope.  Default False.
@@ -1876,19 +2149,27 @@ class PP_OCTP:
         ]
         return pd.DataFrame(rows, columns=["result", "run", "value", "fit_error"])
 
-    def _require_t_char(self) -> None:
-        """Every MSD fit except the self-diffusivity needs the characteristic time."""
-        if self.t_char is None:
-            raise RuntimeError(
-                "Run self_diffusivity() first. It sets the characteristic time t_char of the "
-                "system (the time after which the MSD of every group stays above its squared "
-                "coordination-shell radius); no MSD is fitted at shorter times."
+    def _fit_start(self, min_time) -> np.ndarray:
+        """Start of the fit window of every run, in s (tau for reduced lj units)."""
+        if min_time is None:
+            raise ValueError(
+                "min_time is required: the start of the fit window of the MSD, a time "
+                "quantity (one value, or one per run). Normally the characteristic time: "
+                "t_char = characteristic_time(length_scale=...), then min_time=t_char. "
+                "Override it with, e.g., min_time=20*si.PICO*si.SECOND."
             )
+        values = np.atleast_1d(np.asarray(self._as_si(min_time, "time", "min_time"), dtype=float))
+        n_runs = len(self.f_file)
+        if values.size == 1:
+            return np.full(n_runs, values[0])
+        if values.shape != (n_runs,):
+            raise ValueError(f"min_time has {values.size} values for {n_runs} runs: give one "
+                             "value, or one per run (as characteristic_time() returns)")
+        return values
 
-    def _min_time(self, i: int, file_units: dict) -> float:
-        """Characteristic time of run *i* in the native time unit of an OCTP file."""
-        self._require_t_char()
-        return float(self.t_char[i]) / (1.0 if file_units["reduced"] else file_units["time_s"])
+    def _native_temperature(self, i: int, file_units: dict) -> float:
+        """Temperature of run *i* in the temperature unit of an OCTP file (K, epsilon/k_B)."""
+        return self.temperature[i] / file_units["temperature_k"]
 
     def _characteristic_lengths(self, length_scale, solvent: str | None) -> dict:
         """Characteristic length (m, or sigma for lj units) of every group.
@@ -1901,8 +2182,10 @@ class PP_OCTP:
                 missing = [g for g in self.groups if g not in length_scale]
                 if missing:
                     raise ValueError(f"length_scale has no value for the groups {missing}")
-                return {g: float(length_scale[g]) for g in self.groups}
-            return {g: float(length_scale) for g in self.groups}
+                return {g: float(self._as_si(length_scale[g], "length", f"length_scale['{g}']"))
+                        for g in self.groups}
+            return {g: float(self._as_si(length_scale, "length", "length_scale"))
+                    for g in self.groups}
         lengths = {}
         for group in self.groups:
             keys = [c for c in self.results.columns
@@ -1913,9 +2196,9 @@ class PP_OCTP:
                         if k in self.results.columns][:1]
             if len(keys) != 1:
                 raise ValueError(
-                    "self_diffusivity() needs the coordination-shell radius of every group, to "
-                    "find the characteristic time. Pass length_scale (in m: one number, or a "
-                    "dict {group: radius}), or run coord_number() first"
+                    "characteristic_time() needs the characteristic length of every group. Pass "
+                    "length_scale (a length quantity, e.g. 3*si.ANGSTROM, or a dict {group: "
+                    "length}), or run coord_number() first for the coordination-shell radii"
                     + ("" if not keys else " and pass solvent=... to pick one of " + str(keys))
                     + f". Missing or ambiguous for group '{group}'."
                 )
@@ -1924,6 +2207,7 @@ class PP_OCTP:
 
     def electrical_conductivity(
         self,
+        min_time=None,
         min_displacement: float = 0.0,
         plotting: bool = False,
         print_per_run: bool = False,
@@ -1943,6 +2227,12 @@ class PP_OCTP:
 
         Parameters
         ----------
+        min_time : time quantity, one value or one per run (plain numbers in tau for reduced
+            lj units)
+            Start of the fit window: MSD points at shorter times are not fitted.  Normally
+            the characteristic time, ``min_time=t_char`` with
+            ``t_char = characteristic_time(...)``; another value overrides it, e.g.
+            ``min_time=20*si.PICO*si.SECOND``.  Required.
         plotting : bool
             Whether to plot the dipole MSDs and fits. Default is False.
         print_per_run : bool
@@ -1951,7 +2241,7 @@ class PP_OCTP:
         if not self.mandatory_ran:
             self.mandatory_properties()
 
-        self._require_t_char()
+        t_min = self._fit_start(min_time)
         conductivity = np.zeros(len(self.f_file))
         conductivity_error = np.zeros(len(self.f_file))
         for i in range(len(self.f_file)):
@@ -1962,10 +2252,11 @@ class PP_OCTP:
             msd_all = np.array(data["MSD_all"])
             slope, slope_error, time_fit, fit = self.diff_calculator(
                 time, msd_all, min_displacement=min_displacement,
-                min_time=self._min_time(i, file_units), return_error=True,
+                min_time=t_min[i] / file_units["time_s"], return_error=True,
             )
             volume_native = self.volume[i] / file_units["volume_m3"]
-            factor = file_units["electrical_conductivity"] / (volume_native * self.temperature[i])
+            factor = file_units["electrical_conductivity"] / (
+                volume_native * self._native_temperature(i, file_units))
             conductivity[i] = slope * factor
             conductivity_error[i] = abs(slope_error * factor)
 
@@ -2029,7 +2320,9 @@ class PP_OCTP:
 
         # Per run: each run's own volume and temperature; the fit errors of the
         # coefficients are taken as independent
-        prefactor = co.e ** 2 / (co.k * self.temperature * self.volume)
+        # (reduced lj units: k_B = 1 and the charges in units of q)
+        e, k_b = (1.0, 1.0) if self.units["reduced"] else (co.e, co.k)
+        prefactor = e ** 2 / (k_b * self.temperature * self.volume)
 
         if method == "direct":
             # Onsager method: OCTP 2.0 Onsager MSDs are divided by N_total

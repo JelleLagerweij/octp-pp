@@ -2,6 +2,7 @@
 files with other names (run-phase names as in the test runs, set with ``filenames``), give the
 same results as the default ``.dat`` files."""
 import numpy as np
+import si_units as si
 
 from .test_fit_window_errors import _pp
 
@@ -25,8 +26,9 @@ def _to_xvg(dat):
 
 
 def _results(pp):
-    pp.self_diffusivity(length_scale={"A": 2e-10, "B": 1e-10})
-    pp.viscosity()
+    t_char = pp.characteristic_time(length_scale={"A": 2 * si.ANGSTROM, "B": 1 * si.ANGSTROM})
+    pp.self_diffusivity(min_time=t_char)
+    pp.viscosity(min_time=t_char)
     return pp.results.copy()
 
 

@@ -504,20 +504,26 @@ def retrieve_property(
     property_name: str,
     group: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Collect a scalar property across molality sub-directories."""
+    """Collect a scalar property across molality sub-directories.
+
+    *property_name* is the name of a result in ``postprocessed.csv`` (``Viscosity all``),
+    with or without its unit (``Viscosity all/[Pa*s]``).
+    """
+    from octp_pp import _split_label, read_results  # lazy: octp_pp imports this module
+
     base_folder = Path(base_folder)
     molality_dirs = [d for d in os.listdir(base_folder) if d.startswith("molality_")]
     molality_values, property_values, property_uncertainties = [], [], []
+    name = _split_label(property_name)[0]
 
     for d in molality_dirs:
         fp = base_folder / d / f"T_{int(temperature)}" / "postprocessed.csv"
         if fp.exists():
-            df = pd.read_csv(str(fp))
-            molality_key = f"Molality {group}/[mol/kg]"
-            if property_name in df.columns:
-                molality_values.append(df[molality_key].iloc[0])
-                property_values.append(df[property_name].iloc[0])
-                property_uncertainties.append(df[property_name].iloc[1])
+            table = read_results(fp)
+            if name in table.columns:
+                molality_values.append(table.loc["Mean", f"Molality {group}"])
+                property_values.append(table.loc["Mean", name])
+                property_uncertainties.append(table.loc["std", name])
 
     return np.array(molality_values), np.array(property_values), np.array(property_uncertainties)
 
