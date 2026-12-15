@@ -1503,9 +1503,10 @@ class PP_OCTP:
         Must be called before every other MSD fit, because it sets the characteristic time
         ``t_char`` of the system:
 
-        1. For every group and run, find the time after which the per-molecule MSD stays
-           above ``L**2``, with ``L`` the characteristic length of the group (its
-           coordination-shell radius).  Below that time the motion is not diffusive yet.
+        1. For every group and run, find the time after which the per-molecule mean squared
+           displacement (6x the OCTP file value, which is MSD/6) stays above ``L**2``, with
+           ``L`` the characteristic length of the group (its coordination-shell radius).
+           Below that time the motion is not diffusive yet.
         2. ``t_char`` of a run is the largest of these times over the groups.  No fit of
            this or any later method uses MSD points at ``t < t_char``.
         3. With ``YH_correction`` the viscosity is fitted (from ``t_char`` on) before the
@@ -1551,13 +1552,15 @@ class PP_OCTP:
             }
             msd_runs.append((np.array(data["Time"]), msds, file_units))
 
-        # 1-2. characteristic time per run: MSD of every group above L^2 from then on
+        # 1-2. characteristic time per run: MSD of every group above L^2 from then on.
+        # The OCTP files hold MSD/6 (slope = D), so the mean squared displacement is 6x the
+        # file value.
         t_char = np.zeros(n_runs)
         for i, (time, msds, file_units) in enumerate(msd_runs):
             time_si = 1.0 if file_units["reduced"] else file_units["time_s"]
             length_si = 1.0 if file_units["reduced"] else file_units["length_m"]
             for group, msd in msds.items():
-                below = np.flatnonzero(msd < (lengths[group] / length_si) ** 2)
+                below = np.flatnonzero(6.0 * msd < (lengths[group] / length_si) ** 2)
                 if below.size and below[-1] == len(msd) - 1:
                     raise ValueError(
                         f"The MSD of group '{group}' in run {self.f_runs[i]} ends below the "

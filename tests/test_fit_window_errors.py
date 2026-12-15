@@ -6,7 +6,11 @@ import octp_pp as octp
 
 TIME = np.arange(10, 2010, 10.0)  # fs (LAMMPS real)
 SLOPE = 0.01                       # Angstrom^2/fs in the diffusive regime
-T_CROSS = 400.0                    # fs: MSD of group A reaches (2 Angstrom)^2 here
+T_CROSS = 400.0                    # fs: MSD of group A (6x the file value) reaches L_A^2 here
+L_A = np.sqrt(23.7) * 1e-10        # m: 6 * SLOPE * t = 23.7 A^2 between 390 and 400 fs
+L_B = np.sqrt(5.85) * 1e-10        # m: B (half the MSD) reaches 5.85 A^2 between 190 and 200 fs
+T_NOISE = 600.0                    # fs: the noise starts here (a noise-free MSD gives fit error 0)
+L_NOISE = {"A": np.sqrt(35.7) * 1e-10, "B": L_B}  # m: A reaches 35.7 A^2 at 600 fs, so t_char = T_NOISE
 
 
 def _msd(phase=0.0):
@@ -56,11 +60,11 @@ def test_other_fits_require_self_diffusivity_first(tmp_path):
 
 def test_characteristic_time_is_the_last_crossing_of_the_slowest_group(tmp_path):
     pp = _pp(tmp_path)
-    # A crosses (2 A)^2 = 4 A^2 at 400 fs; B (half the MSD) crosses (1 A)^2 = 1 A^2 at 200 fs
-    pp.self_diffusivity(length_scale={"A": 2e-10, "B": 1e-10})
+    # the file holds MSD/6: A crosses L_A^2 at 400 fs, B (half the MSD) crosses L_B^2 at 200 fs
+    pp.self_diffusivity(length_scale={"A": L_A, "B": L_B})
     assert pp.t_char[0] == pytest.approx(T_CROSS * 1e-15)
     assert pp.results["Characteristic time/[s]"][0] == pytest.approx(T_CROSS * 1e-15)
-    assert pp.results["Characteristic length A/[m]"][0] == pytest.approx(2e-10)
+    assert pp.results["Characteristic length A/[m]"][0] == pytest.approx(L_A)
     # the window fitted to B starts at t_char, not at B's own crossing
     data = octp._core.parse_octp_file(str(pp.f_file[0] / pp.f_Ds))
     _, t_fit, _ = pp.diff_calculator(np.array(data["Time"]), np.array(data["MSD__B"]),
@@ -71,7 +75,7 @@ def test_characteristic_time_is_the_last_crossing_of_the_slowest_group(tmp_path)
 
 def test_single_run_reports_the_fit_error(tmp_path):
     pp = _pp(tmp_path)
-    pp.self_diffusivity(length_scale=2e-10)
+    pp.self_diffusivity(length_scale=L_NOISE)
     value, error = pp.per_run["Self diffusivity A/[m^2/s]"]
     assert error[0] > 0
     assert pp.results["Self diffusivity A/[m^2/s]"][1] == pytest.approx(error[0])
@@ -83,7 +87,7 @@ def test_several_runs_std_or_propagated_error(tmp_path):
     std_pp = _pp(tmp_path / "a", n_runs=3)
     prop_pp = _pp(tmp_path / "b", n_runs=3, error_propagation=True)
     for pp in (std_pp, prop_pp):
-        pp.self_diffusivity(length_scale=2e-10)
+        pp.self_diffusivity(length_scale=L_NOISE)
     key = "Self diffusivity A/[m^2/s]"
     values, errors = std_pp.per_run[key]
     assert std_pp.results[key][1] == pytest.approx(np.std(values))
@@ -92,12 +96,12 @@ def test_several_runs_std_or_propagated_error(tmp_path):
 
 def test_yeh_hummer_error_includes_the_viscosity_error(tmp_path):
     pp = _pp(tmp_path)
-    pp.self_diffusivity(length_scale=2e-10, YH_correction=True)
+    pp.self_diffusivity(length_scale=L_NOISE, YH_correction=True)
     d_yh, err_yh = pp.per_run["Self diffusivity YH_cor A/[m^2/s]"]
     eta, eta_err = pp.per_run["Viscosity all/[Pa*s]"]
     assert eta_err[0] > 0
     correction = 2.837297 * 1.380649e-23 * pp.temperature / (6 * np.pi * eta * pp.box_length)
     slope, slope_err, _, _ = pp.diff_calculator(
-        TIME, _msd(), min_time=T_CROSS, return_error=True)
+        TIME, _msd(), min_time=T_NOISE, return_error=True)
     assert d_yh[0] == pytest.approx(slope * 1e-5 + correction[0])
     assert err_yh[0] == pytest.approx(np.hypot(slope_err * 1e-5, correction[0] * eta_err[0] / eta[0]))
